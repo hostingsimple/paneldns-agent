@@ -1,0 +1,302 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"time"
+
+	"github.com/hostingsimple/paneldns-agent/internal/accounts"
+	"github.com/hostingsimple/paneldns-agent/internal/config"
+	"github.com/hostingsimple/paneldns-agent/internal/engine"
+	"github.com/hostingsimple/paneldns-agent/internal/enrol"
+	"github.com/hostingsimple/paneldns-agent/internal/host"
+	"github.com/hostingsimple/paneldns-agent/internal/protocol"
+	"github.com/hostingsimple/paneldns-agent/internal/source"
+	"github.com/hostingsimple/paneldns-agent/internal/syspath"
+	"github.com/hostingsimple/paneldns-agent/internal/writeback"
+	"github.com/hostingsimple/paneldns-agent/internal/zonefile"
+)
+
+// Seams for tests.
+var (
+	panelName   = host.Panel
+	fileUIDFunc = fileUID
+	// runWHMAPI1 runs whmapi1 by its checked absolute path, with a fixed
+	// PATH and no inherited environment, and no shell (D-31, D-36).
+	runWHMAPI1 = func(ctx context.Context, argv []string) ([]byte, error) {
+		p, err := syspath.Exact(argv[0])
+		if err != nil {
+			return nil, err
+		}
+		cmd := exec.CommandContext(ctx, p, argv[1:]...)
+		cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C"}
+		return cmd.Output()
+	}
+)
+
+// zoneReader reads a zone as a push would (listing, then the source's read
+// and the canonical form), for the write-back's conflict check (D-36).
+func zoneReader(src source.Source) func(ctx context.Context, zone string) (*zonefile.Canonical, error) {
+	return func(ctx context.Context, zone string) (*zonefile.Canonical, error) {
+		ref, err := findZone(ctx, src, zone)
+		if err != nil {
+			return nil, err
+		}
+		c, _, err := engine.Prepare(ctx, src, ref)
+		return c, err
+	}
+}
+
+func findZone(ctx context.Context, src source.Source, zone string) (source.ZoneRef, error) {
+	l, err := src.List(ctx)
+	if err != nil {
+		return source.ZoneRef{}, err
+	}
+	for _, r := range l.Zones {
+		if r.Name == zone {
+			return r, nil
+		}
+	}
+	return source.ZoneRef{}, fmt.Errorf("zone %s isn't one this agent reads", zone)
+}
+
+// writebackApplier picks how edits are made here: cPanel through the root
+// helper's whmapi1, a PowerDNS API source directly, anything else refused.
+func (a *agent) writebackApplier() writeback.Applier {
+	panel := panelName()
+	switch {
+	case panel == host.PanelCPanel:
+		return writeback.SpoolApplier{StateDir: a.stateDir}
+	case a.cfg.ZoneSource == config.SourcePowerDNSAPI:
+		pdns, ok := a.src.(*source.PowerDNS)
+		if !ok {
+			return writeback.Unsupported{Panel: panel}
+		}
+		return writeback.PowerDNSApplier{
+			Read: zoneReader(a.src),
+			Replace: func(ctx context.Context, zone, owner, typ string, ttl int, rdata []string) error {
+				ref, err := findZone(ctx, a.src, zone)
+				if err != nil {
+					return err
+				}
+				return pdns.ReplaceRRSet(ctx, ref, owner, typ, ttl, rdata)
+			},
+		}
+	}
+	return writeback.Unsupported{Panel: panel}
+}
+
+// writebackOwners is the owner file as writeback.Owners, nil when there is
+// none (a nil engine.Owners must not become a non-nil interface).
+func writebackOwners(o engine.Owners) writeback.Owners {
+	if o == nil {
+		return nil
+	}
+	return o
+}
+
+// writebacksHook is the engine's Writebacks callback (D-36): pull and make
+// edits when PanelDNS says some wait, and report results still unsent.
+func (a *agent) writebacksHook() func(ctx context.Context, pending int) {
+	r := &writeback.Runner{
+		API: a.client, Owners: writebackOwners(a.owners), Read: zoneReader(a.src), Apply: a.writebackApplier(),
+		Store: &writeback.Store{Path: filepath.Join(a.stateDir, writeback.StoreFile)}, Log: a.log,
+	}
+	outbox := filepath.Join(a.stateDir, writeback.OutboxDir)
+	return func(ctx context.Context, pending int) {
+		if pending == 0 && len(r.Store.Unacked()) == 0 && !dirHasFiles(outbox) {
+			return
+		}
+		if n, err := r.Run(ctx); err != nil {
+			a.log.Warn("portal edits", "err", err)
+		} else if n > 0 {
+			a.log.Info("portal edits reported", "results", n)
+		}
+	}
+}
+
+func dirHasFiles(dir string) bool {
+	ents, err := os.ReadDir(dir)
+	return err == nil && len(ents) > 0
+}
+
+// accountsHook is the engine's Accounts callback (D-37): send the export
+// the root helper wrote when it differs from what PanelDNS stored, at most
+// once an hour for the same list.
+func (a *agent) accountsHook() func(ctx context.Context, stored string) {
+	var lastHash string
+	var lastSent time.Time
+	path := filepath.Join(a.stateDir, accounts.File)
+	return func(ctx context.Context, stored string) {
+		m, err := accounts.Load(path)
+		if err != nil {
+			a.log.Warn("account emails", "err", err)
+			return
+		}
+		h := accounts.Hash(m)
+		if len(m) == 0 || h == stored || (h == lastHash && time.Since(lastSent) < time.Hour) {
+			return
+		}
+		users := make([]string, 0, len(m))
+		for u := range m {
+			users = append(users, u)
+		}
+		sort.Strings(users)
+		if len(users) > protocol.MaxAccountsPerRequest {
+			a.log.Warn("account emails: more accounts than one request takes; the first are sent", "accounts", len(users), "sent", protocol.MaxAccountsPerRequest)
+			users = users[:protocol.MaxAccountsPerRequest]
+		}
+		req := &protocol.AccountsRequest{Hash: h}
+		for _, u := range users {
+			req.Accounts = append(req.Accounts, protocol.Account{Username: u, Email: m[u]})
+		}
+		lastHash, lastSent = h, time.Now()
+		resp, err := a.client.Accounts(ctx, req)
+		if err != nil {
+			a.log.Warn("account emails", "err", err)
+			return
+		}
+		a.log.Info("account emails sent", "accounts", len(req.Accounts), "stored", resp.Stored)
+	}
+}
+
+// lookupAgentIDs returns the agent user's uid and gid.
+var lookupAgentIDs = func() (int, int, error) {
+	u, err := user.Lookup(enrol.User)
+	if err != nil {
+		return 0, 0, fmt.Errorf("user %s not found (the package creates it): %w", enrol.User, err)
+	}
+	uid, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		return 0, 0, err
+	}
+	gid, err := strconv.Atoi(u.Gid)
+	return uid, gid, err
+}
+
+// cmdExportAccounts is `paneldns-agent export-accounts` (root, the
+// accounts timer; D-37): username -> contact email, nothing else, to the
+// state directory, owned by the agent user. Off: the export is removed.
+func cmdExportAccounts(args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("export-accounts", stderr)
+	configPath := fs.String("config", config.DefaultPath, "config file")
+	stateDir := fs.String("state-dir", config.StateDir, "state directory")
+	if fs.Parse(args) != nil {
+		return 2
+	}
+	if geteuid() != 0 {
+		fmt.Fprintln(stderr, "paneldns-agent export-accounts must run as root (the panel's account files are root's)")
+		return 1
+	}
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		fmt.Fprintln(stderr, "paneldns-agent export-accounts:", err)
+		return 1
+	}
+	out := filepath.Join(*stateDir, accounts.File)
+	if !cfg.AccountEmails {
+		if err := os.Remove(out); err != nil && !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintln(stderr, "paneldns-agent export-accounts:", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, "export-accounts: ACCOUNT_EMAILS is off; nothing exported")
+		return 0
+	}
+	var m map[string]string
+	switch p := panelName(); p {
+	case host.PanelCPanel:
+		m, err = accounts.ReadCPanel(accounts.CPanelUsersDir)
+	case host.PanelDirectAdmin:
+		m, err = accounts.ReadDirectAdmin(accounts.DirectAdminUsersDir)
+	default:
+		fmt.Fprintf(stdout, "export-accounts: account emails aren't read on %s in this version\n", p)
+		m = map[string]string{}
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "paneldns-agent export-accounts:", err)
+		return 1
+	}
+	uid, gid, err := lookupAgentIDs()
+	if err != nil {
+		fmt.Fprintln(stderr, "paneldns-agent export-accounts:", err)
+		return 1
+	}
+	if err := accounts.Write(out, m, uid, gid); err != nil {
+		fmt.Fprintln(stderr, "paneldns-agent export-accounts:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "export-accounts: %d accounts\n", len(m))
+	return 0
+}
+
+// cmdApplyWritebacks is `paneldns-agent apply-writebacks` (root, the
+// write-back path unit; D-36): the edits the agent spooled, checked again
+// and made with whmapi1 on cPanel.
+func cmdApplyWritebacks(args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("apply-writebacks", stderr)
+	configPath := fs.String("config", config.DefaultPath, "config file")
+	stateDir := fs.String("state-dir", config.StateDir, "state directory")
+	if fs.Parse(args) != nil {
+		return 2
+	}
+	if geteuid() != 0 {
+		fmt.Fprintln(stderr, "paneldns-agent apply-writebacks must run as root (whmapi1 runs as root)")
+		return 1
+	}
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		fmt.Fprintln(stderr, "paneldns-agent apply-writebacks:", err)
+		return 1
+	}
+	uid, gid, err := lookupAgentIDs()
+	if err != nil {
+		fmt.Fprintln(stderr, "paneldns-agent apply-writebacks:", err)
+		return 1
+	}
+	ws, paths, err := writeback.Inbox(*stateDir, uid, fileUIDFunc)
+	if err != nil {
+		fmt.Fprintln(stderr, "paneldns-agent apply-writebacks:", err)
+		return 1
+	}
+	src, err := newSource(cfg)
+	if err != nil {
+		fmt.Fprintln(stderr, "paneldns-agent apply-writebacks:", err)
+		return 1
+	}
+	var applier writeback.Applier = writeback.CPanel{Run: runWHMAPI1}
+	if p := panelName(); p != host.PanelCPanel {
+		applier = writeback.Unsupported{Panel: p}
+	}
+	log := newLogger(cfg.LogLevel, stderr)
+	ctx := context.Background()
+	owners := writebackOwners(newOwners(cfg))
+	n := 0
+	for i, w := range ws {
+		// At most once: the spooled edit is removed before it is made, so a
+		// crash part-way can never make it twice.
+		if err := os.Remove(paths[i]); err != nil {
+			fmt.Fprintln(stderr, "paneldns-agent apply-writebacks: edit", w.ID, ":", err)
+			continue
+		}
+		res := protocol.WritebackResult{ID: w.ID, Nonce: w.Nonce, Status: protocol.WritebackFailed,
+			Code: writeback.CodeUnsupported, Message: "WRITEBACK is off in /etc/paneldns-agent.conf on this server"}
+		if cfg.Writeback {
+			res = writeback.ApplyOne(ctx, w, owners, zoneReader(src), applier, time.Now())
+		}
+		writeback.Audit(log, res, &w)
+		if err := writeback.WriteResult(*stateDir, res, uid, gid); err != nil {
+			fmt.Fprintln(stderr, "paneldns-agent apply-writebacks: result of edit", w.ID, ":", err)
+		}
+		n++
+	}
+	fmt.Fprintf(stdout, "apply-writebacks: %d edits handled\n", n)
+	return 0
+}

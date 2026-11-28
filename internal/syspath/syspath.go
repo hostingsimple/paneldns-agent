@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"runtime"
 	"strings"
 )
@@ -79,4 +80,30 @@ func CommandContext(ctx context.Context, name string, args ...string) (*exec.Cmd
 // IsNotFound reports whether err says a program was not found.
 func IsNotFound(err error) bool {
 	return errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist)
+}
+
+// evalSymlinks is filepath.EvalSymlinks; replaced in tests.
+var evalSymlinks = filepath.EvalSymlinks
+
+// Exact checks a program at a fixed absolute path (cPanel's whmapi1, D-36)
+// the way Find checks one in Dirs: a regular, executable file that root owns
+// and only root can change, in a directory with the same property. Symbolic
+// links are resolved first, and the target is what is checked.
+func Exact(p string) (string, error) {
+	if !path.IsAbs(p) {
+		return "", fmt.Errorf("syspath: %q is not an absolute path", p)
+	}
+	real, err := evalSymlinks(p)
+	if err != nil {
+		return "", &exec.Error{Name: p, Err: exec.ErrNotFound}
+	}
+	fi, err := os.Stat(real)
+	if err != nil || !fi.Mode().IsRegular() || (runtime.GOOS != "windows" && fi.Mode().Perm()&0o111 == 0) {
+		return "", &exec.Error{Name: p, Err: exec.ErrNotFound}
+	}
+	di, err := os.Stat(filepath.Dir(real))
+	if err != nil || !ownerOK(fi) || !ownerOK(di) {
+		return "", &exec.Error{Name: p, Err: fmt.Errorf("%w (refused, not owned by root or writable by others: %s)", exec.ErrNotFound, real)}
+	}
+	return real, nil
 }

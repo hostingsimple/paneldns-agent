@@ -1,0 +1,14 @@
+# paneldns-agent-accounts.timer: hourly, and soon after boot (docs/DECISIONS.md D-37).
+# Enable it only with ACCOUNT_EMAILS=yes: systemctl enable --now paneldns-agent-accounts.timer
+
+[Unit]
+Description=PanelDNS agent: read panel accounts' contact emails hourly
+Documentation=https://github.com/hostingsimple/paneldns-agent/blob/main/docs/INSTALL.md
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1h
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

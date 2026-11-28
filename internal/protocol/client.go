@@ -267,6 +267,24 @@ func (c *Client) CheckReport(ctx context.Context, r *CheckReportRequest) (*Check
 	return out, c.do(ctx, PathCheckReport, true, fixed(r), out)
 }
 
+// Accounts sends the panel accounts' contact emails (D-37).
+func (c *Client) Accounts(ctx context.Context, r *AccountsRequest) (*AccountsResponse, error) {
+	out := &AccountsResponse{}
+	return out, c.do(ctx, PathAccounts, true, fixed(r), out)
+}
+
+// WritebacksPull fetches the portal edits waiting for this server (D-36).
+func (c *Client) WritebacksPull(ctx context.Context) (*WritebacksPullResponse, error) {
+	out := &WritebacksPullResponse{}
+	return out, c.do(ctx, PathWritebacksPull, true, fixed(struct{}{}), out)
+}
+
+// WritebacksAck reports what became of the edits (D-36).
+func (c *Client) WritebacksAck(ctx context.Context, r *WritebacksAckRequest) (*WritebacksAckResponse, error) {
+	out := &WritebacksAckResponse{}
+	return out, c.do(ctx, PathWritebacksAck, true, fixed(r), out)
+}
+
 // Inventory implements engine.API.
 func (c *Client) Inventory(ctx context.Context, r *InventoryRequest) (*InventoryResponse, error) {
 	out := &InventoryResponse{}

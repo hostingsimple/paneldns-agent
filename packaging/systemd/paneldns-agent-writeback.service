@@ -1,0 +1,45 @@
+# paneldns-agent-writeback.service: makes portal edits in cPanel
+# (docs/DECISIONS.md D-36). Started by paneldns-agent-writeback.path.
+#
+# Runs `paneldns-agent apply-writebacks` as root. It does nothing unless
+# WRITEBACK=yes in /etc/paneldns-agent.conf. For each edit the agent spooled
+# (a regular file the agent user owns, at most 64 KB) it checks again what
+# the agent checked: the type allowlist (never SOA or NS), the values, the
+# zone's owner in the panel's owner file, and that the record set is still
+# the one PanelDNS last received. Then it runs whmapi1 (addzonerecord,
+# editzonerecord, removezonerecord) by its absolute path, with an argument
+# vector and no shell, and writes the result for the agent to report. At
+# most 50 edits a start.
+#
+# whmapi1 rewrites cPanel's zone files and named's configuration and asks
+# cPanel to reload named, so the filesystem can't be made read-only here;
+# what it may run is limited instead: one program, by absolute path, with
+# arguments the helper built from checked values.
+
+[Unit]
+Description=PanelDNS agent: make portal edits in cPanel
+Documentation=https://github.com/hostingsimple/paneldns-agent/blob/main/docs/INSTALL.md
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/paneldns-agent apply-writebacks
+TimeoutStartSec=10min
+User=root
+NoNewPrivileges=yes
+UMask=0077
+PrivateTmp=yes
+ProtectHome=yes
+# whmapi1 talks to cPanel's own services on this server only.
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+RestrictRealtime=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+SystemCallArchitectures=native
+MemoryMax=512M
+TasksMax=64
+Nice=10

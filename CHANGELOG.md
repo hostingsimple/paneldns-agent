@@ -30,6 +30,21 @@ Support on more RHEL-family releases checked: Rocky Linux 8 and 9, AlmaLinux 8 a
   is refused. With `HTTPS_PROXY` the proxy's address is checked; the PowerDNS API never uses a
   proxy. The AXFR fallback's `dig` target is checked before `dig` runs. `--check` reports the
   guard and what it allows, next to the cgroup v1 warning, and the service logs it at start.
+- **Portal edits written back to the panel (off unless you turn it on).** With `WRITEBACK=yes`
+  in `/etc/paneldns-agent.conf`, a client's record edit in the PanelDNS portal is made in the
+  panel by this agent, and the zone then syncs as usual. PanelDNS can't turn it on. The agent
+  checks every edit again: A, AAAA, CNAME, MX, TXT, SRV and CAA only, never SOA or NS; the zone's
+  owner in the panel must be the client's account; a record set changed in the panel since
+  PanelDNS last saw it is a conflict and is never overwritten; at most 200 edits a day per zone.
+  PowerDNS servers (CyberPanel among them) are written through the local API; cPanel through
+  `whmapi1`, run by the new root helper `paneldns-agent apply-writebacks` and its path unit, so
+  the agent itself stays unprivileged. DirectAdmin and the other panels answer "unsupported" for
+  now (D-36). Needs PanelDNS 3.141.0 or later.
+- **Panel accounts' contact emails (off unless you turn it on).** With `ACCOUNT_EMAILS=yes` and
+  `paneldns-agent-accounts.timer` enabled, the root helper `paneldns-agent export-accounts` reads
+  only each cPanel or DirectAdmin account's contact address, hourly, and the agent sends them to
+  PanelDNS when the setup collects them, to prefill new clients (D-37). The agent user never reads
+  the panel's account files.
 
 ### Fixed
 

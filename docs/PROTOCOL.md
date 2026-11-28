@@ -147,7 +147,7 @@ Sent once per scan interval, after the cycle's other requests, and by `--check`.
  "zone_count": 412, "excluded_count": 3, "signed_count": 1,
  "scan_started_at": 1795000000, "scan_completed_at": 1795000004,
  "errors": [{"zone": "example.com", "code": "read_failed", "message": "named-compilezone failed: …"}],
- "check": false}
+ "check": false, "local": {"writeback": false, "account_emails": false}}
 ```
 
 - `zone_count` counts names reported as not excluded (including zones that failed to read);
@@ -159,6 +159,10 @@ Sent once per scan interval, after the cycle's other requests, and by `--check`.
   acknowledged content). `zone` is absent for source-wide errors.
 - `check: true` marks a heartbeat sent by `paneldns-agent --check`; it carries the same data and
   must not trigger anything a normal heartbeat wouldn't. [P-11]
+- `local` (0.1.9+) is what the server admin allows in `/etc/paneldns-agent.conf`:
+  `WRITEBACK` and `ACCOUNT_EMAILS` (D-36, D-37). PanelDNS offers portal edits or asks for
+  account emails only from a server that reports them on; an agent that doesn't send `local`
+  allows neither.
 
 Answer (every field optional):
 
@@ -166,7 +170,8 @@ Answer (every field optional):
 {"config": {"interval": 60, "resync": 21600, "exclude": ["*.test.example.com"]},
  "latest_version": "1.1.0", "minimum_version": "1.0.0", "minimum_grace_until": 1796000000,
  "resync": false, "resync_names": ["example.com"], "rotate_key": false,
- "check_requested": false, "cluster_name": "Brand A", "source_name": "web1"}
+ "check_requested": false, "cluster_name": "Brand A", "source_name": "web1",
+ "writebacks_pending": 0, "collect_account_emails": false, "accounts_hash": ""}
 ```
 
 - `config` is the overlay of spec 7.2. `interval` (seconds, used only if ≥ 15) and `resync`
@@ -181,6 +186,12 @@ Answer (every field optional):
 - `check_requested: true` → after this cycle the service runs the same checks as `--check` and
   sends the report to section 4.8, at most once every 10 minutes (D-35). Agents before 0.1.8
   ignore it.
+- `writebacks_pending: N` (0.1.9+, only while `local.writeback` is on) → after this cycle the
+  agent pulls the portal edits (4.10) and makes them in the panel (D-36). It also reports any
+  result PanelDNS hasn't taken yet.
+- `collect_account_emails: true` (0.1.9+, only acted on while `local.account_emails` is on) →
+  the agent sends its accounts' emails (4.9) when their list's hash differs from
+  `accounts_hash`, at most once an hour for the same list (D-37).
 
 ### 4.5 `POST /api/agent/v1/inventory`
 
@@ -271,6 +282,54 @@ the service after `check_requested` (`trigger: "requested"`). Signed like every 
 `report` is at most 256 KB of JSON and never carries a `--zone` dump (`--upload` and `--zone`
 can't be combined). The answer is `{"report_id": 12}`; PanelDNS keeps only each check's section,
 status and message (D-35).
+
+### 4.9 `POST /api/agent/v1/accounts` (0.1.9+, D-37)
+
+Panel accounts' contact emails, read by the root helper `export-accounts`. Signed like every other
+request; at most 5,000 accounts.
+
+```json
+{"accounts": [{"username": "alice", "email": "alice@example.com"}], "hash": "<sha256 hex>"}
+```
+
+`hash` is SHA-256 of the list's `username	email
+` lines, sorted. PanelDNS stores the emails only
+while the setup collects them, and only for usernames this server reported as a zone owner. The
+answer is `{"stored": 1}`.
+
+### 4.10 `POST /api/agent/v1/writebacks/pull` and `/writebacks/ack` (0.1.9+, D-36)
+
+Pull (empty body) answers the portal edits waiting for this server, at most 50, oldest first:
+
+```json
+{"writebacks": [{"id": 41, "nonce": "<32 hex>", "zone": "example.com", "owner": "alice",
+  "action": "update", "name": "www", "type": "A",
+  "old": {"name": "www", "type": "A", "content": "192.0.2.10", "ttl": 300, "priority": null},
+  "new": {"name": "www", "type": "A", "content": "192.0.2.20", "ttl": 300, "priority": null},
+  "rrset_hash": "<sha256 hex>", "expires_at": 1795086400}]}
+```
+
+- `name` is relative to the zone (`@` for the apex). MX and SRV keep `priority` apart; SRV
+  `content` is `weight port target`; TXT `content` is the unquoted text.
+- `rrset_hash` is SHA-256 (hex) of the record set (owner and type) as PanelDNS last received it:
+  its canonical lines (5.3), sorted, joined with `
+`; an empty set hashes the empty string. The
+  agent computes the same from the panel's zone just before making the edit, and answers
+  `conflict` when they differ.
+- An edit delivered and not acknowledged within 15 minutes is delivered again (at most 5 times).
+
+Ack reports what became of them:
+
+```json
+{"results": [{"id": 41, "nonce": "<32 hex>", "status": "applied"},
+  {"id": 42, "nonce": "<32 hex>", "status": "failed", "code": "not_owner", "message": "…"},
+  {"id": 43, "nonce": "<32 hex>", "status": "conflict"}]}
+```
+
+`status` is `applied`, `failed` or `conflict`. Failure codes: `refused_by_panel`, `not_owner`,
+`type_not_allowed`, `invalid`, `cap`, `expired`, `unsupported`, `replayed`. PanelDNS takes a
+result only for an edit it delivered to this server with that nonce; the answer is
+`{"taken": 3}`. What PanelDNS serves comes from the zone's next push, never from the edit.
 
 ## 5. Canonical zone text and content hash (spec 7.4, 8.7)
 
@@ -419,6 +478,9 @@ problem), `unauthorized` (401), `upgrade_required` (426). Any other code is logg
 | `sequence.json` | 0600 | epoch and last seq |
 | `state.json` | 0600 | per-zone fingerprint, hash, acknowledged hash, last status; pending deletions; last inventory |
 | `pdns-api-key` | 0600 | PowerDNS sources only |
+| `writeback-applied.json` | 0600 | D-36: edit ids handled (last 5,000), results not yet acknowledged, edits with the root helper, today's counts |
+| `writeback/inbox/`, `writeback/outbox/` | 0700 / 0750 | D-36, cPanel: edits for the root helper, and its results |
+| `account-emails.json` | 0640 | D-37: username → email, written by the root helper `export-accounts` |
 
 ## 9. Choices made where spec section 8 is ambiguous
 

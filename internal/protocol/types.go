@@ -26,6 +26,11 @@ const (
 	PathDeletions = BasePath + "/deletions"
 	// PathCheckReport takes a --check report (D-35).
 	PathCheckReport = BasePath + "/check-report"
+	// D-36 / D-37: portal edits written back to the panel, and panel
+	// accounts' contact emails (PanelDNS 3.141.0+).
+	PathAccounts       = BasePath + "/accounts"
+	PathWritebacksPull = BasePath + "/writebacks/pull"
+	PathWritebacksAck  = BasePath + "/writebacks/ack"
 )
 
 // Limits the agent applies before sending (spec 7.5, 8.5).
@@ -139,6 +144,15 @@ type HeartbeatRequest struct {
 	ScanCompletedAt int64       `json:"scan_completed_at"`
 	Errors          []ZoneError `json:"errors"`
 	Check           bool        `json:"check,omitempty"` // sent by --check
+	// Local is what this server's own config allows (D-36, D-37).
+	// PanelDNS offers neither to a server that doesn't say so.
+	Local *Local `json:"local,omitempty"`
+}
+
+// Local reports the server admin's own switches in /etc/paneldns-agent.conf.
+type Local struct {
+	Writeback     bool `json:"writeback"`
+	AccountEmails bool `json:"account_emails"`
 }
 
 // Overlay is the server's config overlay (spec 7.2).
@@ -162,6 +176,91 @@ type HeartbeatResponse struct {
 	// CheckRequested asks the service to run --check and upload the
 	// report (D-35).
 	CheckRequested bool `json:"check_requested,omitempty"`
+	// WritebacksPending is how many portal edits wait for this server
+	// (D-36); 0 unless this server reported Local.Writeback.
+	WritebacksPending int `json:"writebacks_pending,omitempty"`
+	// CollectAccountEmails asks for the panel accounts' contact emails
+	// (D-37); AccountsHash is the hash of the list PanelDNS last stored.
+	CollectAccountEmails bool   `json:"collect_account_emails,omitempty"`
+	AccountsHash         string `json:"accounts_hash,omitempty"`
+}
+
+// Account is one panel account's contact email (D-37).
+type Account struct {
+	Username string `json:"username"`
+	Email    string `json:"email"`
+}
+
+// MaxAccountsPerRequest bounds POST /accounts.
+const MaxAccountsPerRequest = 5000
+
+// AccountsRequest is POST /accounts. Hash identifies the list, so an
+// unchanged list isn't sent again.
+type AccountsRequest struct {
+	Accounts []Account `json:"accounts"`
+	Hash     string    `json:"hash"`
+}
+
+// AccountsResponse answers /accounts.
+type AccountsResponse struct {
+	Stored int `json:"stored"`
+}
+
+// WritebackRecord is a record as PanelDNS holds it: Name relative to the
+// zone ("@" for the apex); MX and SRV keep their priority apart; SRV
+// content is "weight port target"; TXT content is unquoted.
+type WritebackRecord struct {
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Content  string `json:"content"`
+	TTL      int    `json:"ttl"`
+	Priority *int   `json:"priority"`
+}
+
+// Writeback is one portal edit to make on the panel (D-36).
+type Writeback struct {
+	ID        int64            `json:"id"`
+	Nonce     string           `json:"nonce"`
+	Zone      string           `json:"zone"`
+	Owner     string           `json:"owner"`
+	Action    string           `json:"action"` // create, update, delete
+	Name      string           `json:"name"`
+	Type      string           `json:"type"`
+	Old       *WritebackRecord `json:"old"`
+	New       *WritebackRecord `json:"new"`
+	RRSetHash string           `json:"rrset_hash"`
+	ExpiresAt int64            `json:"expires_at"`
+}
+
+// WritebacksPullResponse answers POST /writebacks/pull.
+type WritebacksPullResponse struct {
+	Writebacks []Writeback `json:"writebacks"`
+}
+
+// Writeback result statuses and failure codes (D-36).
+const (
+	WritebackApplied  = "applied"
+	WritebackFailed   = "failed"
+	WritebackConflict = "conflict"
+)
+
+// WritebackResult is one edit's outcome.
+type WritebackResult struct {
+	ID      int64  `json:"id"`
+	Nonce   string `json:"nonce"`
+	Status  string `json:"status"`
+	Code    string `json:"code,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+// WritebacksAckRequest is POST /writebacks/ack.
+type WritebacksAckRequest struct {
+	Results []WritebackResult `json:"results"`
+}
+
+// WritebacksAckResponse answers /writebacks/ack.
+type WritebacksAckResponse struct {
+	Taken int `json:"taken"`
 }
 
 // Check report triggers (D-35).

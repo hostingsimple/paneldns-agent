@@ -116,3 +116,23 @@ func TestSetValuesKeepsCommentsAndAppends(t *testing.T) {
 		t.Fatalf("append failed: %q", out2)
 	}
 }
+
+// TestLocalSwitches: WRITEBACK and ACCOUNT_EMAILS are off unless set, and
+// only yes/no style values are accepted (D-36, D-37).
+func TestLocalSwitches(t *testing.T) {
+	base := "PANELDNS_URL=https://app.example\n"
+	c, err := Parse(base)
+	if err != nil || c.Writeback || c.AccountEmails {
+		t.Fatalf("defaults: %+v %v", c, err)
+	}
+	c, err = Parse(base + "WRITEBACK=yes\nACCOUNT_EMAILS=True\n")
+	if err != nil || !c.Writeback || !c.AccountEmails {
+		t.Fatalf("on: %+v %v", c, err)
+	}
+	if _, err := Parse(base + "WRITEBACK=maybe\n"); err == nil {
+		t.Fatal("WRITEBACK=maybe accepted")
+	}
+	if len(c.Warnings) != 0 {
+		t.Fatalf("known keys warned: %v", c.Warnings)
+	}
+}

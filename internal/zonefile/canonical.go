@@ -457,3 +457,32 @@ func splitLabels(s string) ([][]byte, error) {
 	}
 	return append(out, l), nil
 }
+
+// CanonicalRecord returns the canonical line (PROTOCOL.md 5.3) of one
+// record written in master-file form ("owner ttl IN type rdata", owner
+// absolute or relative to origin), exactly as MakeCanonical writes it. Used
+// by the portal write-back (DECISIONS D-36) to compare and build record sets.
+func CanonicalRecord(text, origin string) (string, error) {
+	rrs, err := Parse([]byte(text+"\n"), Options{Origin: origin, File: "record"})
+	if err != nil {
+		return "", err
+	}
+	if len(rrs) != 1 {
+		return "", fmt.Errorf("expected one record, got %d", len(rrs))
+	}
+	apex, err := CanonicalName(strings.TrimSuffix(origin, ".")+".", ".")
+	if err != nil {
+		return "", err
+	}
+	rr := rrs[0]
+	owner, err := CanonicalName(rr.Name, apex)
+	if err != nil {
+		return "", err
+	}
+	typ := CanonicalType(rr.Type)
+	line := owner + " " + strconv.FormatUint(uint64(rr.TTL), 10) + " IN " + typ
+	if data := canonicalRdata(typ, rr.Data, apex); data != "" {
+		line += " " + data
+	}
+	return line, nil
+}
