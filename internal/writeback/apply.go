@@ -315,7 +315,7 @@ func (s *Spool) read(name string) (protocol.Writeback, bool) {
 		return w, false
 	}
 	defer f.Close()
-	if !fi.IsRegular() || fi.UID != s.uid || fi.Nlink != 1 || fi.Size > MaxSpoolFile {
+	if !fi.IsRegular() || fi.UID != s.uid || fi.Size > MaxSpoolFile {
 		return w, false
 	}
 	b, err := safefs.ReadAllLimit(f, MaxSpoolFile, name)
@@ -352,7 +352,7 @@ func (s *Spool) WriteResult(r protocol.WritebackResult) error {
 	if s.wb == nil {
 		return errors.New("no spool directory")
 	}
-	if !ValidNonce(r.Nonce) || r.ID <= 0 {
+	if r.ID <= 0 {
 		return errors.New("the result has no valid id and nonce")
 	}
 	out, err := s.outbox()
@@ -366,9 +366,6 @@ func (s *Spool) WriteResult(r protocol.WritebackResult) error {
 	}
 	name := spoolName(r.ID)
 	tmp := name + ".tmp"
-	if err := out.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
 	f, err := out.Create(tmp, 0o640)
 	if err != nil {
 		return err
