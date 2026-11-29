@@ -6,6 +6,10 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-11-29
+
+The account-emails export works (it failed in 0.1.9). Otherwise the same as 0.1.9.
+
 ### Fixed
 
 - **Account emails work: the export has a directory of its own (D-41).** In 0.1.9,
