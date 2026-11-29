@@ -6,6 +6,29 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Account emails work: the export has a directory of its own (D-41).** In 0.1.9,
+  `ACCOUNT_EMAILS=yes` failed with a permission error: the root helper `export-accounts` runs
+  without `CAP_DAC_OVERRIDE` and could not create `account-emails.json` in the agent's 0700 state
+  directory. It now writes `/var/lib/paneldns-agent/accounts/account-emails.json`; the directory
+  is `root:paneldns-agent` 0750 and the file 0640, so the agent user reads the export and can't
+  change it. The package and the helper's unit (`StateDirectory=`) make the directory. The helper
+  needs less than before: `CAP_DAC_READ_SEARCH` alone (no `CAP_CHOWN`; its unit runs with
+  `Group=paneldns-agent`), and it can write only `accounts/`, not the rest of the state directory.
+  It refuses an `accounts/` that isn't a root-owned directory writable by root alone. The agent's
+  unit mounts `accounts/` read-only.
+- **Upgrading from 0.1.9:** the package removes `/var/lib/paneldns-agent/account-emails.json` if
+  a run by hand left one; the agent no longer reads that path and the timer writes the new export
+  within the hour. Nothing to do on package installs; tarball installs see docs/INSTALL.md.
+
+### Changed
+
+- CI runs the helpers for real on AlmaLinux and Rocky Linux 8 and 9: the accounts helper writes
+  an export the agent user can read, and the write-back helper takes an edit the agent user spooled
+  and leaves a result the agent user can read and remove (it was already able to: it runs with
+  root's full capabilities, D-36). The EL service test reports every release before failing.
+
 ## [0.1.9] - 2026-11-29
 
 Support on more RHEL-family releases checked: Rocky Linux 8 and 9, AlmaLinux 8 and 9, CentOS 7

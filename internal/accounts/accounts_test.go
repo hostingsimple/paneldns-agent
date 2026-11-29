@@ -1,6 +1,7 @@
 package accounts
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -43,7 +44,7 @@ func TestSymlinkNeverFollowed(t *testing.T) {
 func TestWriteLoadHash(t *testing.T) {
 	p := filepath.Join(t.TempDir(), File)
 	m := map[string]string{"b": "b@example.com", "a": "a@example.com"}
-	if err := Write(p, m, -1, -1); err != nil {
+	if err := Write(p, m, -1); err != nil {
 		t.Fatal(err)
 	}
 	got, err := Load(p)
@@ -58,5 +59,78 @@ func TestWriteLoadHash(t *testing.T) {
 	}
 	if CleanEmail("x@localhost") != "" || CleanEmail(`"a b"@example.com`) != "" || CleanEmail("ok@example.org") != "ok@example.org" {
 		t.Fatal("CleanEmail")
+	}
+}
+
+// TestPaths: the export is accounts/account-emails.json in the state
+// directory, not the state directory itself, where 0.1.9 put it and the
+// root helper could not write (D-41).
+func TestPaths(t *testing.T) {
+	if got := filepath.ToSlash(Path("/var/lib/paneldns-agent")); got != "/var/lib/paneldns-agent/accounts/account-emails.json" {
+		t.Errorf("Path = %s", got)
+	}
+	if got := filepath.ToSlash(DirPath("/var/lib/paneldns-agent")); got != "/var/lib/paneldns-agent/accounts" {
+		t.Errorf("DirPath = %s", got)
+	}
+	if Path("/s") == filepath.Join("/s", LegacyFile) {
+		t.Error("the export is still at the 0.1.9 path")
+	}
+	if DirMode != 0o750 || FileMode != 0o640 {
+		t.Errorf("modes %#o %#o, want 0750 0640", DirMode, FileMode)
+	}
+}
+
+// TestPrepareDir: made when missing; anything at the name that isn't a
+// directory owned by root is never written to (the agent user owns the
+// state directory around it).
+func TestPrepareDir(t *testing.T) {
+	root := func(fs.FileInfo) int { return 0 }
+	state := t.TempDir()
+	dir := DirPath(state)
+	if err := PrepareDir(dir, -1, root); err != nil {
+		t.Fatalf("missing: %v", err)
+	}
+	if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
+		t.Fatalf("not made: %v", err)
+	}
+	if err := PrepareDir(dir, -1, root); err != nil {
+		t.Fatalf("existing: %v", err)
+	}
+	if err := PrepareDir(dir, -1, func(fs.FileInfo) int { return 1000 }); err == nil {
+		t.Error("accepted a directory the agent user owns")
+	}
+
+	file := filepath.Join(t.TempDir(), Dir)
+	os.WriteFile(file, nil, 0o600)
+	if err := PrepareDir(file, -1, root); err == nil {
+		t.Error("accepted a file")
+	}
+	link := filepath.Join(t.TempDir(), Dir)
+	if err := os.Symlink(t.TempDir(), link); err != nil {
+		t.Skip("no symlinks here:", err)
+	}
+	if err := PrepareDir(link, -1, root); err == nil {
+		t.Error("accepted a link to a directory")
+	}
+}
+
+// TestWriteReplacesTemporaryFile: a file left at the temporary name is
+// replaced, never written through.
+func TestWriteReplacesTemporaryFile(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, File)
+	target := filepath.Join(t.TempDir(), "target")
+	os.WriteFile(target, []byte("keep"), 0o600)
+	if err := os.Symlink(target, p+".tmp"); err != nil {
+		t.Skip("no symlinks here:", err)
+	}
+	if err := Write(p, map[string]string{"a": "a@example.com"}, -1); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(target); string(b) != "keep" {
+		t.Fatalf("wrote through the link: %q", b)
+	}
+	if m, err := Load(p); err != nil || m["a"] != "a@example.com" {
+		t.Fatalf("export %v %v", m, err)
 	}
 }

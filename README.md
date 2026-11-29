@@ -79,7 +79,8 @@ including the canonical zone text and content hash, in [`docs/PROTOCOL.md`](docs
 - HTTPS only, certificate always verified. PanelDNS also refuses requests from addresses that
   are not on the server's IP allowlist; the agent says so plainly in its log and in `--check`.
 - The service runs as the `paneldns-agent` user with no capabilities, `NoNewPrivileges`,
-  `ProtectSystem=strict` (only `/var/lib/paneldns-agent` is writable), `ProtectHome=yes`, a
+  `ProtectSystem=strict` (only `/var/lib/paneldns-agent` is writable, not its `accounts/`
+  directory, which the account email helper writes), `ProtectHome=yes`, a
   `@system-service` seccomp filter, no access to loopback (so not to rndc), link-local (cloud
   metadata), multicast or private and shared address ranges, the rndc key and `pdns.conf` made
   inaccessible, and `MemoryMax=128M`; see

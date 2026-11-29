@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/hostingsimple/paneldns-agent/internal/accounts"
+	"github.com/hostingsimple/paneldns-agent/internal/config"
 	"github.com/hostingsimple/paneldns-agent/internal/host"
 	"github.com/hostingsimple/paneldns-agent/internal/protocol"
 	"github.com/hostingsimple/paneldns-agent/internal/writeback"
@@ -27,10 +28,20 @@ func rootSeams(t *testing.T, panel string) {
 	lookupAgentIDs = func() (int, int, error) { return -1, -1, nil }
 }
 
-// TestExportAccounts: only with ACCOUNT_EMAILS=yes, only the address; off
-// removes the export (D-37).
+// rootDirs makes every file look root's to export-accounts (fileUIDFunc).
+func rootDirs(t *testing.T) {
+	t.Helper()
+	old := fileUIDFunc
+	fileUIDFunc = func(fs.FileInfo) int { return 0 }
+	t.Cleanup(func() { fileUIDFunc = old })
+}
+
+// TestExportAccounts: only with ACCOUNT_EMAILS=yes, only the address, to
+// accounts/account-emails.json (D-41), never the 0.1.9 path; off removes
+// the export (D-37).
 func TestExportAccounts(t *testing.T) {
 	rootSeams(t, host.PanelCPanel)
+	rootDirs(t)
 	dir := t.TempDir()
 	users := t.TempDir()
 	old := accounts.CPanelUsersDir
@@ -44,22 +55,86 @@ func TestExportAccounts(t *testing.T) {
 	if code := realMain([]string{"export-accounts", "--config", conf, "--state-dir", dir}, &out, &out); code != 0 {
 		t.Fatalf("code %d: %s", code, out.String())
 	}
-	b, _ := os.ReadFile(filepath.Join(dir, accounts.File))
+	b, _ := os.ReadFile(filepath.Join(dir, "accounts", "account-emails.json"))
 	if strings.TrimSpace(string(b)) != `{"alice":"alice@example.com"}` {
 		t.Fatalf("export %s", b)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, accounts.LegacyFile)); err == nil {
+		t.Fatal("export written to the 0.1.9 path in the state directory")
 	}
 
 	os.WriteFile(conf, []byte("PANELDNS_URL=https://app.example.com\n"), 0o640)
 	if code := realMain([]string{"export-accounts", "--config", conf, "--state-dir", dir}, &out, &out); code != 0 {
 		t.Fatalf("off: code %d", code)
 	}
-	if _, err := os.Stat(filepath.Join(dir, accounts.File)); err == nil {
+	if _, err := os.Stat(accounts.Path(dir)); err == nil {
 		t.Fatal("export kept with ACCOUNT_EMAILS off")
 	}
 
 	geteuid = func() int { return 1000 }
 	if code := realMain([]string{"export-accounts", "--config", conf, "--state-dir", dir}, &out, &out); code != 1 {
 		t.Fatalf("non-root: code %d", code)
+	}
+}
+
+// TestExportAccountsRefusesForeignDir: an accounts/ the agent user owns (it
+// owns the state directory around it) is never written to (D-41).
+func TestExportAccountsRefusesForeignDir(t *testing.T) {
+	rootSeams(t, host.PanelNone)
+	old := fileUIDFunc
+	fileUIDFunc = func(fs.FileInfo) int { return 1000 }
+	t.Cleanup(func() { fileUIDFunc = old })
+	dir := t.TempDir()
+	os.Mkdir(accounts.DirPath(dir), 0o750)
+	conf := filepath.Join(dir, "paneldns-agent.conf")
+	os.WriteFile(conf, []byte("PANELDNS_URL=https://app.example.com\nACCOUNT_EMAILS=yes\n"), 0o640)
+	var out bytes.Buffer
+	if code := realMain([]string{"export-accounts", "--config", conf, "--state-dir", dir}, &out, &out); code != 1 {
+		t.Fatalf("code %d: %s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "not owned by root") {
+		t.Errorf("message: %s", out.String())
+	}
+	if _, err := os.Lstat(accounts.Path(dir)); err == nil {
+		t.Fatal("export written into a directory root doesn't own")
+	}
+}
+
+// TestAccountsDirAgrees pins the accounts directory everywhere it is named
+// (D-41): the helper's unit may write only there, systemd and the package
+// make it root:paneldns-agent 0750, the agent's unit has it read-only, and
+// postinstall makes it and removes a 0.1.9 export.
+func TestAccountsDirAgrees(t *testing.T) {
+	dir := config.StateDir + "/" + accounts.Dir
+	acc := unitSettings(t, "paneldns-agent-accounts.service")
+	for k, v := range map[string]string{
+		"ReadWritePaths": dir, "StateDirectory": "paneldns-agent/" + accounts.Dir, "StateDirectoryMode": "0750",
+		"User": "root", "Group": "paneldns-agent", "UMask": "0077",
+	} {
+		if len(acc[k]) != 1 || acc[k][0] != v {
+			t.Errorf("accounts unit: %s=%q, want %q", k, acc[k], v)
+		}
+	}
+	agent := unitSettings(t, "paneldns-agent.service")
+	if got := agent["ReadOnlyPaths"]; len(got) != 1 || got[0] != "-"+dir {
+		t.Errorf("agent unit: ReadOnlyPaths=%q, want -%s", got, dir)
+	}
+	read := func(name string) string {
+		b, err := os.ReadFile(filepath.Join("..", "..", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.ReplaceAll(string(b), "\r\n", "\n")
+	}
+	if !strings.Contains(read(".goreleaser.yaml"), "- dst: "+dir+"\n        type: dir\n        file_info: { mode: 0750, owner: root, group: paneldns-agent }\n") {
+		t.Error(".goreleaser.yaml: no root:paneldns-agent 0750 directory entry for " + dir)
+	}
+	post := read("packaging/scripts/postinstall.sh")
+	if !strings.Contains(post, "\ninstall -d -m 0750 -o root -g paneldns-agent "+dir+"\n") {
+		t.Error("postinstall doesn't make " + dir)
+	}
+	if !strings.Contains(post, "\nrm -f "+config.StateDir+"/"+accounts.LegacyFile+" ") {
+		t.Error("postinstall doesn't remove the 0.1.9 export")
 	}
 }
 
@@ -110,7 +185,7 @@ func TestRootHelperUnitsOnSystemd239(t *testing.T) {
 	}
 	for k, v := range map[string]string{
 		"User": "root", "ExecStart": "/usr/bin/paneldns-agent export-accounts",
-		"CapabilityBoundingSet": "CAP_DAC_READ_SEARCH CAP_CHOWN", "AmbientCapabilities": "",
+		"CapabilityBoundingSet": "CAP_DAC_READ_SEARCH", "AmbientCapabilities": "",
 		"NoNewPrivileges": "yes", "ProtectSystem": "strict", "PrivateNetwork": "yes", "IPAddressDeny": "any",
 	} {
 		if len(acc[k]) != 1 || acc[k][0] != v {

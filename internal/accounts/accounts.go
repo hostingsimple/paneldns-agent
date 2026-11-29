@@ -5,7 +5,9 @@
 // Only the root helper (paneldns-agent export-accounts) reads the panel's
 // files: they hold far more than the address (plan, IPs, limits), so the
 // agent user is never given access to them. The helper writes only
-// username -> email to File in the state directory, owned by the agent user.
+// username -> email to File in Dir, a directory of its own in the state
+// directory (D-41): root's, group paneldns-agent, so the agent user reads
+// the export but can't change it, and the helper needs no CAP_DAC_OVERRIDE.
 package accounts
 
 import (
@@ -19,12 +21,31 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 )
 
-// File is the export in the state directory.
-const File = "account-emails.json"
+// Where the export lives (D-41). Dir is in the state directory, root:paneldns-agent
+// 0750, made by the package (and by the helper unit's StateDirectory=); File in it
+// is root:paneldns-agent 0640. The state directory itself is the agent user's 0700,
+// which the root helper, without CAP_DAC_OVERRIDE, can search but not write.
+const (
+	Dir      = "accounts"
+	File     = "account-emails.json"
+	DirMode  = 0o750
+	FileMode = 0o640
+	// LegacyFile is where 0.1.9 meant the export to go, in the state directory
+	// itself. The helper never could write it there; the agent no longer reads
+	// it, and the package's postinstall removes it.
+	LegacyFile = File
+)
+
+// DirPath is the export's directory in stateDir.
+func DirPath(stateDir string) string { return filepath.Join(stateDir, Dir) }
+
+// Path is the export in stateDir.
+func Path(stateDir string) string { return filepath.Join(stateDir, Dir, File) }
 
 // Panel account files.
 var (
@@ -168,21 +189,77 @@ func Load(path string) (map[string]string, error) {
 	return m, nil
 }
 
-// Write stores m at path atomically, mode 0640, owned by uid:gid.
-func Write(path string, m map[string]string, uid, gid int) error {
+// PrepareDir makes sure dir is the export's directory as the package makes it
+// before the helper writes in it: created when missing (a run by hand on a
+// tarball install), then a real directory, not a link, owned by root and
+// writable by nobody else. The agent user owns the state directory around
+// it, so anything else at that name is the agent's and is never written to.
+// owner reports a file's owner uid; gid, when not -1, is given the new
+// directory.
+func PrepareDir(dir string, gid int, owner func(fs.FileInfo) int) error {
+	if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
+		if err := os.Mkdir(dir, DirMode); err != nil {
+			return err
+		}
+		if gid >= 0 {
+			if err := os.Lchown(dir, -1, gid); err != nil {
+				return err
+			}
+		}
+		if err := os.Chmod(dir, DirMode); err != nil { // the unit's UMask=0077
+			return err
+		}
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%s is not a directory", dir)
+	}
+	if owner(fi) != 0 {
+		return fmt.Errorf("%s is not owned by root (the package makes it root:paneldns-agent %#o; reinstall the package)", dir, DirMode)
+	}
+	// Windows (development builds) has no Unix modes to check.
+	if runtime.GOOS != "windows" && fi.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("%s is writable by its group or others (the package makes it %#o)", dir, DirMode)
+	}
+	return nil
+}
+
+// Write stores m at path atomically, mode FileMode. gid, when not -1, is the
+// file's group: the helper's unit runs with Group=paneldns-agent, so the file
+// already has it and the change needs no CAP_CHOWN (an owner may give its
+// file to a group it is in); run by hand as root, it sets the group.
+func Write(path string, m map[string]string, gid int) error {
 	b, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o640); err != nil {
+	if err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if uid >= 0 {
-		if err := os.Lchown(tmp, uid, gid); err != nil {
-			os.Remove(tmp)
-			return err
-		}
+	// O_EXCL: never through a link or a file left at the temporary name.
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, FileMode)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err == nil {
+		// The unit's UMask=0077 would leave 0600, and the agent user reads
+		// the file through its group.
+		err = f.Chmod(FileMode)
+	}
+	if err == nil && gid >= 0 {
+		err = f.Chown(-1, gid)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return err
 	}
 	return os.Rename(tmp, path)
 }

@@ -127,6 +127,10 @@ nfpms:
       - dst: /var/lib/paneldns-agent
         type: dir
         file_info: { mode: 0700, owner: paneldns-agent, group: paneldns-agent }
+      # The accounts helper's export (DECISIONS D-41): root writes it, the agent user reads it.
+      - dst: /var/lib/paneldns-agent/accounts
+        type: dir
+        file_info: { mode: 0750, owner: root, group: paneldns-agent }
       - src: LICENSE
         dst: /usr/share/doc/paneldns-agent/LICENSE
         file_info: { mode: 0644 }

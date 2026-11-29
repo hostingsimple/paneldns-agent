@@ -87,6 +87,8 @@ done
 	|| fail "config mode/owner: $(stat -c '%a %U %G' /etc/paneldns-agent.conf)"
 [ "$(stat -c '%a %U %G' /var/lib/paneldns-agent)" = "700 paneldns-agent paneldns-agent" ] \
 	|| fail "state dir mode/owner: $(stat -c '%a %U %G' /var/lib/paneldns-agent)"
+# D-41: the accounts helper's directory, root writes, the agent user reads.
+[ "$(stat -c '%a %U %G' /var/lib/paneldns-agent/accounts)" = "750 root paneldns-agent" ] 	|| fail "accounts dir mode/owner: $(stat -c '%a %U %G' /var/lib/paneldns-agent/accounts)"
 # The licence ships in the package. Checked in the package's file list, not on
 # disk: Ubuntu's minimal images exclude /usr/share/doc/* via dpkg path-exclude.
 contents | grep -q '/usr/share/doc/paneldns-agent/LICENSE$' || fail "LICENSE not in package"
@@ -110,11 +112,16 @@ done
 grep -q "gave /var/lib/paneldns-agent/sequence.json back" /tmp/check.txt || { cat /tmp/check.txt; fail "repair not reported"; }
 rm -f /var/lib/paneldns-agent/sequence.json /var/lib/paneldns-agent/.lock
 
-echo "== reinstall keeps an edited config"
+echo "== reinstall keeps an edited config, puts accounts/ right and removes a 0.1.9 account export (D-41)"
 sed -i 's/^INTERVAL=60 /INTERVAL=120 /' /etc/paneldns-agent.conf
 grep -q '^INTERVAL=120 ' /etc/paneldns-agent.conf || fail "test edit not applied"
+echo '{}' > /var/lib/paneldns-agent/account-emails.json
+chown paneldns-agent:paneldns-agent /var/lib/paneldns-agent/account-emails.json
+chmod 0777 /var/lib/paneldns-agent/accounts
 reinstall
 grep -q '^INTERVAL=120 ' /etc/paneldns-agent.conf || fail "upgrade replaced the edited config"
+[ ! -e /var/lib/paneldns-agent/account-emails.json ] || fail "0.1.9 account export left at the old path"
+[ "$(stat -c '%a %U %G' /var/lib/paneldns-agent/accounts)" = "750 root paneldns-agent" ] 	|| fail "accounts dir not put right on upgrade: $(stat -c '%a %U %G' /var/lib/paneldns-agent/accounts)"
 
 echo "== remove deletes the drop-ins enrol wrote (ACL watcher and agent)"
 mkdir -p /etc/systemd/system/paneldns-agent-acl.path.d /etc/systemd/system/paneldns-agent-acl.service.d /etc/systemd/system/paneldns-agent.service.d
