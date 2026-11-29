@@ -53,6 +53,18 @@ archives:
       - src: packaging/systemd/paneldns-agent-acl.service
         dst: paneldns-agent-acl.service
         info: { mtime: "{{ .CommitDate }}" }
+      - src: packaging/systemd/paneldns-agent-writeback.path
+        dst: paneldns-agent-writeback.path
+        info: { mtime: "{{ .CommitDate }}" }
+      - src: packaging/systemd/paneldns-agent-writeback.service
+        dst: paneldns-agent-writeback.service
+        info: { mtime: "{{ .CommitDate }}" }
+      - src: packaging/systemd/paneldns-agent-accounts.service
+        dst: paneldns-agent-accounts.service
+        info: { mtime: "{{ .CommitDate }}" }
+      - src: packaging/systemd/paneldns-agent-accounts.timer
+        dst: paneldns-agent-accounts.timer
+        info: { mtime: "{{ .CommitDate }}" }
       - src: packaging/paneldns-agent.conf
         dst: paneldns-agent.conf
         info: { mtime: "{{ .CommitDate }}" }
@@ -92,6 +104,20 @@ nfpms:
         file_info: { mode: 0644 }
       - src: packaging/systemd/paneldns-agent-acl.service
         dst: /usr/lib/systemd/system/paneldns-agent-acl.service
+        file_info: { mode: 0644 }
+      # Portal edits and account emails (DECISIONS D-36, D-37): shipped, never
+      # enabled by the package; the admin enables them with the config switch.
+      - src: packaging/systemd/paneldns-agent-writeback.path
+        dst: /usr/lib/systemd/system/paneldns-agent-writeback.path
+        file_info: { mode: 0644 }
+      - src: packaging/systemd/paneldns-agent-writeback.service
+        dst: /usr/lib/systemd/system/paneldns-agent-writeback.service
+        file_info: { mode: 0644 }
+      - src: packaging/systemd/paneldns-agent-accounts.service
+        dst: /usr/lib/systemd/system/paneldns-agent-accounts.service
+        file_info: { mode: 0644 }
+      - src: packaging/systemd/paneldns-agent-accounts.timer
+        dst: /usr/lib/systemd/system/paneldns-agent-accounts.timer
         file_info: { mode: 0644 }
       # A config file: upgrades keep local edits (dpkg conffile, rpm noreplace).
       - src: packaging/paneldns-agent.conf

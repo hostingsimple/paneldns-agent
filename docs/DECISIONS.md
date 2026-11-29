@@ -654,6 +654,77 @@ clears the request when a report arrives, or after an hour.
 zones, the hostname, addresses and error messages. It goes only to the PanelDNS the server is
 enrolled with, which already receives every zone; PanelDNS keeps the checks only.
 
+## D-36 Portal edits written back to the panel (PanelDNS PSYNC-WRITEBACK-01)
+
+**Why.** Hosts map panel accounts to PanelDNS clients (spec 10.9), and their clients see their
+zones read-only in the portal, because the panel is the source of truth and a portal edit would be
+overwritten by the next push. The owner asked for clients to be able to edit them there. PanelDNS
+never logs in to a panel (owner rule), so the edit has to be made by the agent, which is already
+on the server and already trusted with every zone.
+
+**Decision.**
+- **Off unless the server's admin says so.** `WRITEBACK=yes` in `/etc/paneldns-agent.conf`
+  (root's file). PanelDNS's own switch can't turn it on, so a compromised PanelDNS can't make a
+  read-only agent a writer. The heartbeat reports `local.writeback`; PanelDNS offers edits only for
+  zones of a server that reports it on.
+- **Pull, never push.** The heartbeat answer says `writebacks_pending`; the agent pulls (signed
+  like every request) and acknowledges each edit by its id and nonce (PROTOCOL 4.10). A result
+  whose acknowledgement was lost is kept and sent again, never made again.
+- **The agent checks everything again**: the type allowlist (A, AAAA, CNAME, MX, TXT, SRV, CAA;
+  never SOA or NS), the name inside the zone, the values, the expiry, the zone's owner in the
+  panel's owner file (re-read, D-20) against the edit's account, replay (ids kept), and caps (50 a
+  pull, 200 a day per zone, 2,000 a day per server).
+- **Never over a panel edit.** The edit carries the record set's hash as PanelDNS last received
+  it; the agent re-reads the zone (the push's own reading and canonical form) and answers
+  `conflict` when the set changed.
+- **What is served comes from the push.** The panel rewrites its zone; the agent's normal change
+  detection pushes it.
+- **Per panel.** A PowerDNS API source (plain PowerDNS, CyberPanel): one RRset `REPLACE` through
+  the loopback API the agent already reads with its key, as the agent user. cPanel: WHM API 1's
+  `addzonerecord` / `editzonerecord` / `removezonerecord` (line from `dumpzone`), which need
+  root. The agent stays non-root (D-30): it spools the checked edit to
+  `writeback/inbox/<id>.json`, and `paneldns-agent-writeback.path` starts the root oneshot
+  `paneldns-agent apply-writebacks`, which takes only regular files the agent user owns, checks
+  everything again, removes the file before making the edit (at most once), runs
+  `/usr/local/cpanel/bin/whmapi1` by absolute path with an argument vector (D-31: root-owned, not
+  writable by others; no shell, no inherited environment) and writes the result to
+  `writeback/outbox/`. cPanel's TXT limits (no backslash, at most one double quote) are refused
+  before the call, as PanelDNS's cPanel driver does.
+- **Not in this version:** DirectAdmin (its DNS API needs a login key the agent would hold),
+  ISPConfig, Plesk, Virtualmin, HestiaCP, plain BIND (no panel to write to). They answer
+  `unsupported`.
+
+**Residual risk.** With `WRITEBACK=yes`, a compromised PanelDNS can change records (not SOA or NS)
+of panel-owned zones on that server within the caps. It already serves those zones live, so it
+could change their answers anyway; write-back makes such a change persist in the panel. The cPanel
+helper can't be confined to a read-only filesystem, because whmapi1 rewrites cPanel's files; what
+it runs is limited instead. Its unit allows whmapi1 only `localhost`; the agent's own address
+guard (D-39) can't reach into a child process, so on cgroup v1 (EL8's default, D-38), where
+systemd skips `IPAddressDeny=`, whmapi1's connections are limited by cPanel alone. The helper's
+own connections (a PowerDNS API zone read) go through the guard.
+
+## D-37 Panel accounts' contact emails (PanelDNS PSYNC-ACCOUNT-EMAIL-01)
+
+**Why.** Creating a PanelDNS client for each mapped panel account needs an email for the portal
+invite; the panel has it.
+
+**Decision.** Off unless `ACCOUNT_EMAILS=yes`. The account files hold much more than the address
+(plan, IPs, limits), so the agent user is never given access to them (unlike zone files, D-22).
+The root oneshot `paneldns-agent export-accounts`, started hourly by
+`paneldns-agent-accounts.timer`, reads only cPanel's `CONTACTEMAIL` (`/var/cpanel/users/<user>`)
+or DirectAdmin's `email` (`/usr/local/directadmin/data/users/<user>/user.conf`), takes the first
+plain address, and writes username to email to `account-emails.json` (0640, the agent user's).
+Symbolic links are never followed. Its sandbox: `CAP_DAC_READ_SEARCH` and `CAP_CHOWN` only, a
+read-only filesystem but the state directory, no network (`PrivateNetwork=yes`, and
+`RestrictAddressFamilies=AF_INET` then `none`, as for the ACL watcher, so systemd 239 leaves it no
+AF_UNIX either; D-38). The service sends the list when
+PanelDNS collects them (`collect_account_emails`) and its hash differs from what PanelDNS stored.
+With the switch off the export is removed. Both file locations are unconfirmed until read on the
+lab servers.
+
+**Residual risk.** The address goes to the PanelDNS the server is enrolled with; the host is the
+controller of its customers' contact data and decides by the switch.
+
 ## D-38 Supported RHEL-family releases: EL8 and later; EL7 refused (7.1, 7.9)
 
 **Question** (owner, 2026-11-29). Does the rpm install and run on Rocky Linux 8 and 9, AlmaLinux 8
@@ -839,8 +910,13 @@ Go's process-wide defaults through the guard: `http.DefaultTransport` (so `http.
 | Name lookups (for every connection above, `--check`'s lookup of PanelDNS, `update-units`) | all | the guard's resolver or the guarded `net.DefaultResolver`; release builds have `CGO_ENABLED=0`, so Go's resolver is the only one |
 | Anything on `http.DefaultClient` or `http.DefaultTransport` | all | replaced by a guarded transport at start (nothing in the agent uses them today) |
 | AXFR fallback (D-33): `dig @127.0.0.1` | `run`, `--check` | a child process, outside the hook; its server is an IP literal, checked against the same guard before `dig` starts |
+| Portal edits pulled and acknowledged, account emails sent (D-36, D-37) | `run` | the PanelDNS client above |
+| Portal edit on a PowerDNS API source: the RRset `REPLACE` (D-36) | `run` | `source.PowerDNS`'s default client, the same as its reads |
+| Zone re-read by the cPanel write-back helper (D-36) | `apply-writebacks` (root) | the configured source; the helper is the agent binary and installs the same guard, from the agent's unit and drop-ins |
+| `whmapi1` (D-36) | `apply-writebacks` (root) | a child process, outside the hook, with no target the agent chooses; its own unit allows only `localhost` (`IPAddressDeny=any`, `IPAddressAllow=localhost`) |
 
-`named-compilezone`, `named -V` (enrol's detection), `setfacl` and `systemctl` open no IP connections;
+`named-compilezone`, `named -V` (enrol's detection), `setfacl` and `systemctl` open no IP connections,
+nor does `export-accounts` (D-37), whose unit has `PrivateNetwork=yes`;
 `--check` run as root and enrol's self-check start the agent binary itself, which installs its own guard.
 
 **Proxies.** `NewHTTPClient` honours `HTTPS_PROXY` and `NO_PROXY` (`http.ProxyFromEnvironment`;
@@ -864,7 +940,10 @@ allow list at start.
 
 **Not covered.** The guard is not a sandbox: code running inside the agent's process could open
 sockets without the hook, and only the kernel filter (cgroup v2) stops that. Child processes are
-not hooked (`dig` is pre-checked, above). Like `IPAddressAllow=`, the allow list is per address,
+not hooked (`dig` is pre-checked, above). `whmapi1`, which the cPanel write-back helper runs as root
+(D-36), talks to cPanel's own services on the server; only its unit's `IPAddressAllow=localhost`
+keeps it there, and on cgroup v1 (EL8's default) systemd doesn't apply that, so nothing does.
+Like `IPAddressAllow=`, the allow list is per address,
 not per port (D-21: a loopback resolver lets the agent reach `127.0.0.1:953`). On Google Cloud the
 resolver is `169.254.169.254`, the metadata server's address, so the drop-in, and with it the
 guard, allows it; limiting resolver-only entries to port 53 would close that, and is not done

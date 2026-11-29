@@ -197,6 +197,37 @@ it with `systemctl enable --now paneldns-agent-acl.path`. If a burst of changes 
 trigger limit, `systemctl status` shows it failed; `systemctl restart paneldns-agent-acl.path`
 starts it again.
 
+## Portal edits and account emails (optional)
+
+Both are off unless you turn them on here; PanelDNS can't turn them on (docs/DECISIONS.md D-36,
+D-37). The PanelDNS setup must also allow them (Panel Sync, the setup, Owners, Client access).
+
+**Account emails** (cPanel, DirectAdmin): fill in a client's address when the host creates a
+PanelDNS client for a panel account.
+
+```sh
+sudo sed -i 's/^ACCOUNT_EMAILS=.*/ACCOUNT_EMAILS=yes/' /etc/paneldns-agent.conf
+sudo systemctl enable --now paneldns-agent-accounts.timer
+sudo systemctl restart paneldns-agent
+```
+
+The timer runs `paneldns-agent export-accounts` as root hourly; it reads only each account's
+contact address and writes `/var/lib/paneldns-agent/account-emails.json`.
+
+**Portal edits** (cPanel, and PowerDNS servers such as CyberPanel): a client's edit in the
+PanelDNS portal is made in the panel by this agent, then synced as usual. Only A, AAAA, CNAME, MX,
+TXT, SRV and CAA records; never SOA or NS; never over a change made in the panel since.
+
+```sh
+sudo sed -i 's/^WRITEBACK=.*/WRITEBACK=yes/' /etc/paneldns-agent.conf
+sudo systemctl enable --now paneldns-agent-writeback.path   # cPanel only: whmapi1 runs as root
+sudo systemctl restart paneldns-agent
+```
+
+On a PowerDNS server the agent makes the edit itself through the local API; the path unit isn't
+needed. Each edit is logged (`journalctl -u paneldns-agent`, and `-u paneldns-agent-writeback` on
+cPanel). To stop: set the line back to `no`, disable the units, restart the agent.
+
 ## Other systems
 
 Each GitHub release carries `paneldns-agent_<version>_linux_<arch>.tar.gz` (binary, unit files,

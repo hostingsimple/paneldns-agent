@@ -47,6 +47,12 @@ type Config struct {
 	PDNSAPIKeyFile string   // PDNS_API_KEY_FILE
 	OwnersFile     string   // OWNERS_FILE
 	Exclude        []string // EXCLUDE, glob patterns
+	// Writeback lets the agent make portal edits in the panel (D-36), and
+	// AccountEmails lets it report panel accounts' contact emails (D-37).
+	// Both are off unless the server's admin sets them here: PanelDNS can
+	// never turn them on.
+	Writeback     bool // WRITEBACK
+	AccountEmails bool // ACCOUNT_EMAILS
 
 	// Warnings lists non-fatal problems found while parsing, such as
 	// unknown keys. They are logged and shown by --check.
@@ -57,7 +63,7 @@ type Config struct {
 var Keys = []string{
 	"PANELDNS_URL", "INTERVAL", "RESYNC", "LOG_LEVEL", "ZONE_SOURCE",
 	"ZONES_FILE", "CHROOT", "VIEW", "PDNS_API_URL", "PDNS_API_KEY_FILE",
-	"OWNERS_FILE", "EXCLUDE",
+	"OWNERS_FILE", "EXCLUDE", "WRITEBACK", "ACCOUNT_EMAILS",
 }
 
 // Defaults returns the configuration used for keys the file leaves out.
@@ -185,7 +191,30 @@ func Parse(text string) (Config, error) {
 	if v, ok := vals["EXCLUDE"]; ok {
 		c.Exclude = strings.Fields(v)
 	}
+	for _, k := range []struct {
+		key string
+		dst *bool
+	}{{"WRITEBACK", &c.Writeback}, {"ACCOUNT_EMAILS", &c.AccountEmails}} {
+		if v, ok := vals[k.key]; ok {
+			b, err := parseBool(v)
+			if err != nil {
+				return Config{}, fmt.Errorf("%s: %w", k.key, err)
+			}
+			*k.dst = b
+		}
+	}
 	return c, c.Validate()
+}
+
+// parseBool accepts yes/no, true/false, on/off and 1/0, any case; empty is no.
+func parseBool(v string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "yes", "true", "on", "1":
+		return true, nil
+	case "", "no", "false", "off", "0":
+		return false, nil
+	}
+	return false, fmt.Errorf("must be yes or no, not %q", v)
 }
 
 // Validate checks every value.

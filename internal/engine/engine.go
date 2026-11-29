@@ -64,6 +64,10 @@ type Config struct {
 	// CacheBytes bounds zone text kept between a scan and its push;
 	// zones beyond it are read again when sent.
 	CacheBytes int
+	// Writeback and AccountEmails are the server admin's own switches
+	// (WRITEBACK, ACCOUNT_EMAILS; D-36, D-37), reported in every heartbeat.
+	Writeback     bool
+	AccountEmails bool
 }
 
 // Engine runs the push cycle. It is not safe for concurrent use.
@@ -84,6 +88,13 @@ type Engine struct {
 	// CheckRequested is called after a cycle when a heartbeat answer asked
 	// for a self-check (D-35), at most once every CheckRequestInterval.
 	CheckRequested func(ctx context.Context)
+	// Writebacks is called after each cycle while Config.Writeback is on,
+	// with the number of portal edits the last heartbeat said wait (D-36).
+	Writebacks func(ctx context.Context, pending int)
+	// Accounts is called after a cycle when PanelDNS collects account
+	// emails and Config.AccountEmails is on, with the hash of the list it
+	// last stored (D-37).
+	Accounts func(ctx context.Context, storedHash string)
 
 	st         *state.State
 	overlay    protocol.Overlay
@@ -107,6 +118,10 @@ type Engine struct {
 
 	checkDue     bool
 	lastCheckRun time.Time
+
+	writebacksPending int
+	accountsWanted    bool
+	accountsHash      string
 }
 
 // CheckRequestInterval is the shortest time between two requested
@@ -720,6 +735,7 @@ func (e *Engine) HeartbeatRequest(check bool) *protocol.HeartbeatRequest {
 		Panel: e.cfg.Host.Panel, Backend: e.src.Kind(),
 		ScanStartedAt: e.st.ScanStartedAt, ScanCompletedAt: e.st.ScanCompletedAt,
 		Errors: []protocol.ZoneError{}, Check: check, PublicIPs: []string{},
+		Local: &protocol.Local{Writeback: e.cfg.Writeback, AccountEmails: e.cfg.AccountEmails},
 	}
 	if e.cfg.Host.PublicIPs != nil {
 		r.PublicIPs = e.cfg.Host.PublicIPs()
@@ -781,6 +797,10 @@ func (e *Engine) heartbeat(ctx context.Context, check bool) error {
 	if resp.CheckRequested {
 		e.checkDue = true
 	}
+	if !check {
+		e.writebacksPending = resp.WritebacksPending
+		e.accountsWanted, e.accountsHash = resp.CollectAccountEmails, resp.AccountsHash
+	}
 	if resp.MinimumVersion != "" && version.Less(version.Version, resp.MinimumVersion) {
 		e.log.Warn("this agent is below PanelDNS's minimum supported version; update the package",
 			"version", version.Version, "minimum", resp.MinimumVersion, "grace_until", time.Unix(resp.MinimumGraceUntil, 0).UTC().Format(time.RFC3339))
@@ -804,6 +824,18 @@ func (e *Engine) RunRequestedCheck(ctx context.Context) {
 	e.CheckRequested(ctx)
 }
 
+// RunLocalRequests makes the portal edits and sends the account emails a
+// heartbeat answer asked for, each only while the server's admin allows it
+// (D-36, D-37). PanelDNS's answer alone never runs either.
+func (e *Engine) RunLocalRequests(ctx context.Context) {
+	if e.cfg.Writeback && e.Writebacks != nil {
+		e.Writebacks(ctx, e.writebacksPending)
+	}
+	if e.cfg.AccountEmails && e.accountsWanted && e.Accounts != nil {
+		e.Accounts(ctx, e.accountsHash)
+	}
+}
+
 // Run scans every interval and runs a cycle after each scan, or sooner
 // when a backoff delay ends. It returns when ctx is cancelled.
 func (e *Engine) Run(ctx context.Context) error {
@@ -819,6 +851,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		}
 		e.Cycle(ctx)
 		e.RunRequestedCheck(ctx)
+		e.RunLocalRequests(ctx)
 		wake := nextScan
 		if !e.nextAttempt.IsZero() && e.nextAttempt.Before(wake) {
 			wake = e.nextAttempt

@@ -21,6 +21,8 @@ Usage:
   paneldns-agent enrol     --url URL --code - [--config FILE] [--no-acl] [--no-start]
   paneldns-agent fix-acls  [--config FILE]   (root) restore the agent's read ACLs
   paneldns-agent update-units [--config FILE] (root) rewrite this server's unit drop-ins
+  paneldns-agent apply-writebacks [--config FILE] (root) make spooled portal edits (cPanel; WRITEBACK=yes)
+  paneldns-agent export-accounts  [--config FILE] (root) read panel accounts' emails (ACCOUNT_EMAILS=yes)
   paneldns-agent version
 
 --code - reads the enrolment code from standard input
@@ -59,6 +61,10 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		return cmdFixACLs(args[1:], stdout, stderr)
 	case "update-units":
 		return cmdUpdateUnits(args[1:], stdout, stderr)
+	case "apply-writebacks":
+		return cmdApplyWritebacks(args[1:], stdout, stderr)
+	case "export-accounts":
+		return cmdExportAccounts(args[1:], stdout, stderr)
 	case "version", "--version", "-v":
 		fmt.Fprintln(stdout, version.Version)
 		return 0

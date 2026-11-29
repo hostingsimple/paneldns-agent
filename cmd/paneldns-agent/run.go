@@ -127,9 +127,18 @@ func (a *agent) engine(keyPending bool) *engine.Engine {
 		// new epoch and get a full inventory.
 		NeedEpoch:  !a.seq.Exists() || !a.stExists,
 		KeyPending: keyPending,
+		// D-36 / D-37: the server admin's switches, reported in every heartbeat.
+		Writeback:     a.cfg.Writeback,
+		AccountEmails: a.cfg.AccountEmails,
 	}, a.src, a.client, a.owners, a.st, a.log)
 	e.Rotate = a.rotate
 	e.CheckRequested = requestedCheck(a.log, a.configPath, a.stateDir)
+	if a.cfg.Writeback {
+		e.Writebacks = a.writebacksHook()
+	}
+	if a.cfg.AccountEmails {
+		e.Accounts = a.accountsHook()
+	}
 	return e
 }
 

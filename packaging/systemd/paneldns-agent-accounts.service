@@ -1,0 +1,56 @@
+# paneldns-agent-accounts.service: reads the panel accounts' contact emails
+# (docs/DECISIONS.md D-37). Started by paneldns-agent-accounts.timer.
+#
+# Runs `paneldns-agent export-accounts` as root. It does nothing unless
+# ACCOUNT_EMAILS=yes in /etc/paneldns-agent.conf (and removes the export
+# when it is off). It reads only the contact address from each account's
+# file (cPanel /var/cpanel/users/<user> CONTACTEMAIL, DirectAdmin
+# /usr/local/directadmin/data/users/<user>/user.conf email) and writes
+# username -> email to /var/lib/paneldns-agent/account-emails.json (0640,
+# owned by the agent user). The agent user never reads the panel's files.
+
+[Unit]
+Description=PanelDNS agent: read panel accounts' contact emails
+Documentation=https://github.com/hostingsimple/paneldns-agent/blob/main/docs/INSTALL.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/paneldns-agent export-accounts
+TimeoutStartSec=5min
+User=root
+# CAP_DAC_READ_SEARCH reads the account files; CAP_CHOWN hands the export
+# to the agent user.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_CHOWN
+AmbientCapabilities=
+NoNewPrivileges=yes
+UMask=0077
+ProtectSystem=strict
+ReadWritePaths=/var/lib/paneldns-agent
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+# "none" needs systemd 249; 239 (RHEL 8) ignores it and would leave AF_UNIX,
+# and so systemd's root-only private socket, open to this root service.
+# The first line is an allow-list 239 understands (AF_INET in a private
+# network namespace with nothing but loopback); "none" then empties it on
+# 249 and later, as for paneldns-agent-acl.service. docs/DECISIONS.md D-38.
+RestrictAddressFamilies=AF_INET
+RestrictAddressFamilies=none
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryMax=128M
+Nice=10

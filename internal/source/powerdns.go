@@ -315,3 +315,75 @@ func (p *PowerDNS) Running(ctx context.Context) (Running, string) {
 	}
 	return RunningYes, "API answered"
 }
+
+// PDNSRecord is one record of a PowerDNS API RRset.
+type PDNSRecord struct {
+	Content  string `json:"content"`
+	Disabled bool   `json:"disabled"`
+}
+
+// ReplaceRRSet sets one RRset of ref with the API's PATCH (changetype
+// REPLACE; DELETE when contents is empty), for the portal write-back
+// (DECISIONS D-36). owner is absolute with its trailing dot; contents are
+// master-file rdata with absolute names. Only an agent whose admin set
+// WRITEBACK=yes ever calls it.
+// API: https://doc.powerdns.com/authoritative/http-api/zone.html#patch--servers-server_id-zones-zone_id
+func (p *PowerDNS) ReplaceRRSet(ctx context.Context, ref ZoneRef, owner, typ string, ttl int, contents []string) error {
+	type rrset struct {
+		Name       string       `json:"name"`
+		Type       string       `json:"type"`
+		TTL        int          `json:"ttl,omitempty"`
+		ChangeType string       `json:"changetype"`
+		Records    []PDNSRecord `json:"records"`
+	}
+	set := rrset{Name: owner, Type: typ, ChangeType: "REPLACE", TTL: ttl, Records: []PDNSRecord{}}
+	if len(contents) == 0 {
+		set.ChangeType, set.TTL = "DELETE", 0
+	}
+	for _, c := range contents {
+		set.Records = append(set.Records, PDNSRecord{Content: c})
+	}
+	body, err := json.Marshal(map[string]any{"rrsets": []rrset{set}})
+	if err != nil {
+		return err
+	}
+	key, err := p.apiKey(false)
+	if err != nil {
+		return err
+	}
+	check := p.CheckListener
+	if check == nil {
+		check = func(base string) error { return checkListener(base, osReadFile) }
+	}
+	if err := check(p.BaseURL); err != nil {
+		return fmt.Errorf("PowerDNS API: %w", err)
+	}
+	id := ref.key
+	if id == "" {
+		id = ref.Name + "."
+	}
+	rel := "/api/v1/servers/" + url.PathEscape(p.serverID()) + "/zones/" + url.PathEscape(id)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, strings.TrimRight(p.BaseURL, "/")+rel, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-API-Key", key)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := p.client().Do(req)
+	if err != nil {
+		return fmt.Errorf("PowerDNS API: %w", err)
+	}
+	defer resp.Body.Close()
+	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+		var e struct {
+			Error string `json:"error"`
+		}
+		text := strings.TrimSpace(string(msg))
+		if json.Unmarshal(msg, &e) == nil && e.Error != "" {
+			text = e.Error
+		}
+		return fmt.Errorf("PowerDNS refused the change: HTTP %d: %s", resp.StatusCode, text)
+	}
+	return nil
+}

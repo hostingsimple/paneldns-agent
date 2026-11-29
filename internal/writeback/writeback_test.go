@@ -1,0 +1,431 @@
+package writeback
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hostingsimple/paneldns-agent/internal/protocol"
+	"github.com/hostingsimple/paneldns-agent/internal/source"
+	"github.com/hostingsimple/paneldns-agent/internal/zonefile"
+)
+
+const zoneText = `$ORIGIN mapped.example.
+mapped.example. 3600 IN SOA ns1.panel.example. hostmaster.mapped.example. 2026112001 3600 900 604800 300
+mapped.example. 3600 IN NS ns1.panel.example.
+mapped.example. 300 IN A 192.0.2.10
+www.mapped.example. 300 IN CNAME mapped.example.
+mapped.example. 300 IN MX 10 mail.mapped.example.
+`
+
+func canon(t *testing.T, text string) *zonefile.Canonical {
+	t.Helper()
+	rrs, err := zonefile.Parse([]byte(text), zonefile.Options{Origin: "mapped.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rrs, _ = zonefile.Strip(rrs)
+	c, err := zonefile.MakeCanonical(rrs, "mapped.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func ip(n int) *int { return &n }
+
+func edit(action string, old, nw *protocol.WritebackRecord) protocol.Writeback {
+	ref := nw
+	if ref == nil {
+		ref = old
+	}
+	return protocol.Writeback{
+		ID: 7, Nonce: "0123456789abcdef0123456789abcdef", Zone: "mapped.example", Owner: "alice",
+		Action: action, Name: ref.Name, Type: ref.Type, Old: old, New: nw, ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	}
+}
+
+// TestRRSetHashMatchesPanelDNS pins the hash PanelDNS computes
+// (ClusterWriteback::rrsetHash(), PanelSyncWritebackTest): the apex A set of
+// this zone is the one canonical line, and an empty set hashes "".
+func TestRRSetHashMatchesPanelDNS(t *testing.T) {
+	c := canon(t, zoneText)
+	if got := RRSetHash(c, "mapped.example.", "A"); got != "4d284069f541db77c26eb4284f64a5405c2caffa8e1ca6ae5104d2a332d0c0c5" {
+		t.Fatalf("apex A hash %s", got)
+	}
+	if got := RRSetHash(c, "nothing.mapped.example.", "A"); got != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" {
+		t.Fatalf("empty set hash %s", got)
+	}
+}
+
+func TestCheck(t *testing.T) {
+	now := time.Now()
+	a := &protocol.WritebackRecord{Name: "shop", Type: "A", Content: "192.0.2.7", TTL: 300}
+	if f := Check(edit("create", nil, a), now); f != nil {
+		t.Fatalf("valid create refused: %v", f)
+	}
+	cases := map[string]struct {
+		w    protocol.Writeback
+		code string
+	}{
+		"NS":         {edit("create", nil, &protocol.WritebackRecord{Name: "sub", Type: "NS", Content: "ns.example.net", TTL: 300}), CodeType},
+		"SOA":        {edit("create", nil, &protocol.WritebackRecord{Name: "@", Type: "SOA", Content: "x", TTL: 300}), CodeType},
+		"bad IPv4":   {edit("create", nil, &protocol.WritebackRecord{Name: "x", Type: "A", Content: "300.1.1.1", TTL: 300}), CodeInvalid},
+		"apex CNAME": {edit("create", nil, &protocol.WritebackRecord{Name: "@", Type: "CNAME", Content: "x.example.net", TTL: 300}), CodeInvalid},
+		"outside":    {edit("create", nil, &protocol.WritebackRecord{Name: "evil.example.org.", Type: "A", Content: "192.0.2.1", TTL: 300}), CodeInvalid},
+		"bad label":  {edit("create", nil, &protocol.WritebackRecord{Name: "a b", Type: "A", Content: "192.0.2.1", TTL: 300}), CodeInvalid},
+		"TTL":        {edit("create", nil, &protocol.WritebackRecord{Name: "x", Type: "A", Content: "192.0.2.1", TTL: 5}), CodeInvalid},
+		"MX prio":    {edit("create", nil, &protocol.WritebackRecord{Name: "@", Type: "MX", Content: "mail.example.net", TTL: 300}), CodeInvalid},
+		"TXT ctrl":   {edit("create", nil, &protocol.WritebackRecord{Name: "@", Type: "TXT", Content: "a\nb", TTL: 300}), CodeInvalid},
+		"rename":     {edit("update", &protocol.WritebackRecord{Name: "a", Type: "A", Content: "192.0.2.1", TTL: 300}, &protocol.WritebackRecord{Name: "b", Type: "A", Content: "192.0.2.1", TTL: 300}), CodeInvalid},
+		"no old":     {edit("delete", nil, a), CodeInvalid},
+	}
+	for name, c := range cases {
+		if f := Check(c.w, now); f == nil || f.Code != c.code {
+			t.Errorf("%s: got %v, want %s", name, f, c.code)
+		}
+	}
+	expired := edit("create", nil, a)
+	expired.ExpiresAt = now.Add(-time.Minute).Unix()
+	if f := Check(expired, now); f == nil || f.Code != CodeExpired {
+		t.Errorf("expired: %v", f)
+	}
+}
+
+func TestNewSetAndPresentation(t *testing.T) {
+	c := canon(t, zoneText)
+	// Update the apex A: the old value goes, the new one comes, with its TTL.
+	set, ttl, err := NewSet(c, edit("update",
+		&protocol.WritebackRecord{Name: "@", Type: "A", Content: "192.0.2.10", TTL: 300},
+		&protocol.WritebackRecord{Name: "@", Type: "A", Content: "192.0.2.99", TTL: 600}))
+	if err != nil || len(set) != 1 || set[0] != "192.0.2.99" || ttl != 600 {
+		t.Fatalf("update: %v %d %v", set, ttl, err)
+	}
+	// Delete the MX: an empty set.
+	set, _, err = NewSet(c, edit("delete", &protocol.WritebackRecord{Name: "@", Type: "MX", Content: "mail.mapped.example", TTL: 300, Priority: ip(10)}, nil))
+	if err != nil || len(set) != 0 {
+		t.Fatalf("delete: %v %v", set, err)
+	}
+	// A record that isn't there can't be changed.
+	_, _, err = NewSet(c, edit("delete", &protocol.WritebackRecord{Name: "@", Type: "A", Content: "192.0.2.55", TTL: 300}, nil))
+	var f *Failure
+	if !errors.As(err, &f) || f.Code != CodeRefusedByPanel {
+		t.Fatalf("missing record: %v", err)
+	}
+	if got := Presentation(&protocol.WritebackRecord{Type: "TXT", Content: `v=spf1 "x" \ -all`}); got != `"v=spf1 \"x\" \\ -all"` {
+		t.Fatalf("TXT presentation %s", got)
+	}
+	if got := Presentation(&protocol.WritebackRecord{Type: "SRV", Content: "5 443 sip.example.net", Priority: ip(10)}); got != "10 5 443 sip.example.net." {
+		t.Fatalf("SRV presentation %s", got)
+	}
+}
+
+type fakeAPI struct {
+	pull  []protocol.Writeback
+	acks  [][]protocol.WritebackResult
+	fail  error
+	pulls int
+}
+
+func (f *fakeAPI) WritebacksPull(context.Context) (*protocol.WritebacksPullResponse, error) {
+	f.pulls++
+	if f.fail != nil {
+		return nil, f.fail
+	}
+	ws := f.pull
+	f.pull = nil
+	return &protocol.WritebacksPullResponse{Writebacks: ws}, nil
+}
+
+func (f *fakeAPI) WritebacksAck(_ context.Context, r *protocol.WritebacksAckRequest) (*protocol.WritebacksAckResponse, error) {
+	if f.fail != nil {
+		return nil, f.fail
+	}
+	f.acks = append(f.acks, r.Results)
+	return &protocol.WritebacksAckResponse{Taken: len(r.Results)}, nil
+}
+
+type fakeOwners map[string]string
+
+func (fakeOwners) Reload() error { return nil }
+func (o fakeOwners) Owner(z string) (string, bool) {
+	v, ok := o[z]
+	return v, ok
+}
+
+type fakeApplier struct {
+	applied []protocol.Writeback
+	err     error
+	pending bool
+	results []protocol.WritebackResult
+}
+
+func (a *fakeApplier) Apply(_ context.Context, w protocol.Writeback) (bool, error) {
+	if a.err != nil {
+		return false, a.err
+	}
+	a.applied = append(a.applied, w)
+	return a.pending, nil
+}
+
+func (a *fakeApplier) Results() []protocol.WritebackResult {
+	r := a.results
+	a.results = nil
+	return r
+}
+
+func runner(t *testing.T, api *fakeAPI, ap *fakeApplier, text string) *Runner {
+	t.Helper()
+	c := canon(t, text)
+	return &Runner{
+		API: api, Owners: fakeOwners{"mapped.example": "alice"}, Apply: ap,
+		Read:  func(context.Context, string) (*zonefile.Canonical, error) { return c, nil },
+		Store: &Store{Path: filepath.Join(t.TempDir(), StoreFile)},
+	}
+}
+
+func createShop(t *testing.T) protocol.Writeback {
+	w := edit("create", nil, &protocol.WritebackRecord{Name: "shop", Type: "A", Content: "192.0.2.7", TTL: 300})
+	w.RRSetHash = RRSetHash(canon(t, zoneText), "shop.mapped.example.", "A")
+	return w
+}
+
+func TestRunnerAppliesChecksAndAcks(t *testing.T) {
+	ctx := context.Background()
+	api, ap := &fakeAPI{}, &fakeApplier{}
+	r := runner(t, api, ap, zoneText)
+
+	ok := createShop(t)
+	conflict := ok
+	conflict.ID, conflict.RRSetHash = 8, "stale"
+	stranger := ok
+	stranger.ID, stranger.Owner = 9, "mallory"
+	api.pull = []protocol.Writeback{ok, conflict, stranger}
+	if n, err := r.Run(ctx); err != nil || n != 3 {
+		t.Fatalf("run: %d %v", n, err)
+	}
+	if len(ap.applied) != 1 || ap.applied[0].ID != 7 {
+		t.Fatalf("applied %+v", ap.applied)
+	}
+	got := map[int64]protocol.WritebackResult{}
+	for _, res := range api.acks[0] {
+		got[res.ID] = res
+	}
+	if got[7].Status != protocol.WritebackApplied || got[8].Status != protocol.WritebackConflict || got[9].Code != CodeNotOwner {
+		t.Fatalf("results %+v", got)
+	}
+
+	// The same edit again is never made twice.
+	api.pull = []protocol.Writeback{ok}
+	if _, err := r.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(ap.applied) != 1 || api.acks[1][0].Code != CodeReplayed {
+		t.Fatalf("replay: applied %d, ack %+v", len(ap.applied), api.acks[1])
+	}
+}
+
+func TestRunnerResendsALostAck(t *testing.T) {
+	ctx := context.Background()
+	api, ap := &fakeAPI{}, &fakeApplier{}
+	r := runner(t, api, ap, zoneText)
+	w := createShop(t)
+	api.pull = []protocol.Writeback{w}
+	// The pull works; the ack fails.
+	r.API = &ackFailer{fakeAPI: api}
+	if _, err := r.Run(ctx); err == nil {
+		t.Fatal("expected the ack error")
+	}
+	if len(ap.applied) != 1 {
+		t.Fatalf("applied %d", len(ap.applied))
+	}
+	// Redelivered: the kept result is sent, the edit isn't made again.
+	r.API = api
+	api.pull = []protocol.Writeback{w}
+	if n, err := r.Run(ctx); err != nil || n != 1 {
+		t.Fatalf("resend: %d %v", n, err)
+	}
+	if len(ap.applied) != 1 || api.acks[0][0].Status != protocol.WritebackApplied {
+		t.Fatalf("applied %d acks %+v", len(ap.applied), api.acks)
+	}
+}
+
+type ackFailer struct{ *fakeAPI }
+
+func (a *ackFailer) WritebacksAck(context.Context, *protocol.WritebacksAckRequest) (*protocol.WritebacksAckResponse, error) {
+	return nil, errors.New("connection reset")
+}
+
+func TestRunnerSpoolsAndReportsLater(t *testing.T) {
+	ctx := context.Background()
+	api, ap := &fakeAPI{}, &fakeApplier{pending: true}
+	r := runner(t, api, ap, zoneText)
+	w := createShop(t)
+	api.pull = []protocol.Writeback{w}
+	if n, err := r.Run(ctx); err != nil || n != 0 {
+		t.Fatalf("spooled run: %d %v", n, err)
+	}
+	// Delivered again while the root helper works on it: not spooled twice.
+	api.pull = []protocol.Writeback{w}
+	r.Run(ctx)
+	if len(ap.applied) != 1 {
+		t.Fatalf("spooled twice: %d", len(ap.applied))
+	}
+	ap.results = []protocol.WritebackResult{{ID: w.ID, Nonce: w.Nonce, Status: protocol.WritebackApplied}}
+	if n, err := r.Run(ctx); err != nil || n != 1 || api.acks[0][0].Status != protocol.WritebackApplied {
+		t.Fatalf("result run: %d %v %+v", n, err, api.acks)
+	}
+}
+
+func TestRunnerCapsPerZone(t *testing.T) {
+	ctx := context.Background()
+	api, ap := &fakeAPI{}, &fakeApplier{}
+	r := runner(t, api, ap, zoneText)
+	base := createShop(t)
+	for i := 0; i < MaxPerZoneDay; i++ {
+		r.Store.Take("mapped.example", time.Now())
+	}
+	base.ID = 100
+	api.pull = []protocol.Writeback{base}
+	r.Run(ctx)
+	if len(ap.applied) != 0 || api.acks[0][0].Code != CodeCap {
+		t.Fatalf("cap: %d %+v", len(ap.applied), api.acks)
+	}
+}
+
+func TestRunnerWithoutOwnerFileRefuses(t *testing.T) {
+	ctx := context.Background()
+	api, ap := &fakeAPI{}, &fakeApplier{}
+	r := runner(t, api, ap, zoneText)
+	r.Owners = nil
+	api.pull = []protocol.Writeback{createShop(t)}
+	r.Run(ctx)
+	if len(ap.applied) != 0 || api.acks[0][0].Code != CodeNotOwner {
+		t.Fatalf("no owners: %+v", api.acks)
+	}
+}
+
+func TestCPanelCalls(t *testing.T) {
+	ctx := context.Background()
+	var calls [][]string
+	dump := `{"metadata":{"result":1},"data":{"zone":[{"record":[
+		{"Line":12,"name":"mapped.example.","type":"A","address":"192.0.2.10","ttl":300},
+		{"Line":13,"name":"mapped.example.","type":"MX","exchange":"mail.mapped.example","preference":10,"ttl":300},
+		{"Line":14,"name":"mapped.example.","type":"TXT","txtdata":"v=spf1 -all","ttl":300}]}]}}`
+	cp := CPanel{Run: func(_ context.Context, argv []string) ([]byte, error) {
+		calls = append(calls, argv)
+		if argv[2] == "dumpzone" {
+			return []byte(dump), nil
+		}
+		return []byte(`{"metadata":{"result":1}}`), nil
+	}}
+	if _, err := cp.Apply(ctx, edit("create", nil, &protocol.WritebackRecord{Name: "@", Type: "TXT", Content: "hello world", TTL: 300})); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{WHMAPI1, "--output=json", "addzonerecord", "domain=mapped.example", "name=mapped.example.", "class=IN", "ttl=300", "type=TXT", `txtdata="hello world"`}
+	if strings.Join(calls[0], "|") != strings.Join(want, "|") {
+		t.Fatalf("create argv %q", calls[0])
+	}
+	calls = nil
+	if _, err := cp.Apply(ctx, edit("update",
+		&protocol.WritebackRecord{Name: "@", Type: "MX", Content: "mail.mapped.example", TTL: 300, Priority: ip(10)},
+		&protocol.WritebackRecord{Name: "@", Type: "MX", Content: "mx2.example.net", TTL: 600, Priority: ip(20)})); err != nil {
+		t.Fatal(err)
+	}
+	if calls[1][2] != "editzonerecord" || calls[1][4] != "line=13" || calls[1][len(calls[1])-2] != "exchange=mx2.example.net." {
+		t.Fatalf("update argv %q", calls[1])
+	}
+	calls = nil
+	if _, err := cp.Apply(ctx, edit("delete", &protocol.WritebackRecord{Name: "@", Type: "A", Content: "192.0.2.10", TTL: 300}, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(calls[1], " ") != WHMAPI1+" --output=json removezonerecord zone=mapped.example line=12" {
+		t.Fatalf("delete argv %q", calls[1])
+	}
+	// CP-TXT-ALTER-01: values WHM would store as something else are refused.
+	_, err := cp.Apply(ctx, edit("create", nil, &protocol.WritebackRecord{Name: "@", Type: "TXT", Content: `a "b" c`, TTL: 300}))
+	var f *Failure
+	if !errors.As(err, &f) || f.Code != CodeInvalid {
+		t.Fatalf("quoted TXT: %v", err)
+	}
+	// cPanel refusing: the reason is kept.
+	cp.Run = func(context.Context, []string) ([]byte, error) {
+		return []byte(`{"metadata":{"result":0,"reason":"Invalid zone"}}`), nil
+	}
+	if _, err := cp.Apply(ctx, edit("create", nil, &protocol.WritebackRecord{Name: "x", Type: "A", Content: "192.0.2.1", TTL: 300})); err == nil || !strings.Contains(err.Error(), "Invalid zone") {
+		t.Fatalf("refusal: %v", err)
+	}
+}
+
+func TestSpoolInboxAndOutbox(t *testing.T) {
+	dir := t.TempDir()
+	w := createShop(t)
+	pending, err := SpoolApplier{StateDir: dir}.Apply(context.Background(), w)
+	if err != nil || !pending {
+		t.Fatalf("spool: %v %v", pending, err)
+	}
+	owner := func(fs.FileInfo) int { return 1000 }
+	ws, paths, err := Inbox(dir, 1000, owner)
+	if err != nil || len(ws) != 1 || ws[0].ID != w.ID || len(paths) != 1 {
+		t.Fatalf("inbox: %+v %v", ws, err)
+	}
+	// A file the agent user doesn't own is removed, never acted on.
+	ws, _, _ = Inbox(dir, 1000, func(fs.FileInfo) int { return 0 })
+	if len(ws) != 0 {
+		t.Fatalf("someone else's file taken: %+v", ws)
+	}
+	if _, err := os.Stat(paths[0]); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("foreign file kept: %v", err)
+	}
+	if err := WriteResult(dir, protocol.WritebackResult{ID: w.ID, Nonce: w.Nonce, Status: protocol.WritebackApplied}, -1, -1); err != nil {
+		t.Fatal(err)
+	}
+	res := SpoolApplier{StateDir: dir}.Results()
+	if len(res) != 1 || res[0].ID != w.ID {
+		t.Fatalf("results %+v", res)
+	}
+	if again := (SpoolApplier{StateDir: dir}).Results(); len(again) != 0 {
+		t.Fatalf("results read twice: %+v", again)
+	}
+}
+
+func TestPowerDNSReplace(t *testing.T) {
+	var body map[string]any
+	var method, path, key string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method, path, key = r.Method, r.URL.EscapedPath(), r.Header.Get("X-API-Key")
+		b, _ := io.ReadAll(r.Body)
+		json.Unmarshal(b, &body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	keyFile := filepath.Join(t.TempDir(), "key")
+	os.WriteFile(keyFile, []byte("secret\n"), 0o600)
+	p := &source.PowerDNS{BaseURL: srv.URL, KeyFile: keyFile, CheckListener: func(string) error { return nil }}
+	c := canon(t, zoneText)
+	a := PowerDNSApplier{
+		Read: func(context.Context, string) (*zonefile.Canonical, error) { return c, nil },
+		Replace: func(ctx context.Context, zone, owner, typ string, ttl int, rdata []string) error {
+			return p.ReplaceRRSet(ctx, source.ZoneRef{Name: zone}, owner, typ, ttl, rdata)
+		},
+	}
+	w := edit("create", nil, &protocol.WritebackRecord{Name: "@", Type: "A", Content: "192.0.2.11", TTL: 300})
+	if _, err := a.Apply(context.Background(), w); err != nil {
+		t.Fatal(err)
+	}
+	set := body["rrsets"].([]any)[0].(map[string]any)
+	recs := set["records"].([]any)
+	if method != http.MethodPatch || path != "/api/v1/servers/localhost/zones/mapped.example." || key != "secret" ||
+		set["changetype"] != "REPLACE" || set["name"] != "mapped.example." || len(recs) != 2 {
+		t.Fatalf("PATCH %s %s %q %+v", method, path, key, set)
+	}
+}

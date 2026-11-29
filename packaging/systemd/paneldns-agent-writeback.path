@@ -1,0 +1,20 @@
+# paneldns-agent-writeback.path: makes portal edits in cPanel (docs/DECISIONS.md D-36).
+#
+# Only when the server's admin set WRITEBACK=yes in /etc/paneldns-agent.conf
+# and enabled this unit (systemctl enable --now paneldns-agent-writeback.path).
+# The agent, which is not root, writes each checked edit to the spool below;
+# this starts paneldns-agent-writeback.service, which makes it with whmapi1.
+
+[Unit]
+Description=PanelDNS agent: make portal edits in cPanel
+Documentation=https://github.com/hostingsimple/paneldns-agent/blob/main/docs/INSTALL.md
+
+[Path]
+DirectoryNotEmpty=/var/lib/paneldns-agent/writeback/inbox
+MakeDirectory=no
+Unit=paneldns-agent-writeback.service
+TriggerLimitIntervalSec=10s
+TriggerLimitBurst=200
+
+[Install]
+WantedBy=paths.target
