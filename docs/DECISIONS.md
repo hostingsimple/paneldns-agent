@@ -698,7 +698,10 @@ on the server and already trusted with every zone.
 of panel-owned zones on that server within the caps. It already serves those zones live, so it
 could change their answers anyway; write-back makes such a change persist in the panel. The cPanel
 helper can't be confined to a read-only filesystem, because whmapi1 rewrites cPanel's files; what
-it runs is limited instead.
+it runs is limited instead. Its unit allows whmapi1 only `localhost`; the agent's own address
+guard (D-39) can't reach into a child process, so on cgroup v1 (EL8's default, D-38), where
+systemd skips `IPAddressDeny=`, whmapi1's connections are limited by cPanel alone. The helper's
+own connections (a PowerDNS API zone read) go through the guard.
 
 ## D-37 Panel accounts' contact emails (PanelDNS PSYNC-ACCOUNT-EMAIL-01)
 
@@ -712,7 +715,9 @@ The root oneshot `paneldns-agent export-accounts`, started hourly by
 or DirectAdmin's `email` (`/usr/local/directadmin/data/users/<user>/user.conf`), takes the first
 plain address, and writes username to email to `account-emails.json` (0640, the agent user's).
 Symbolic links are never followed. Its sandbox: `CAP_DAC_READ_SEARCH` and `CAP_CHOWN` only, a
-read-only filesystem but the state directory, no network. The service sends the list when
+read-only filesystem but the state directory, no network (`PrivateNetwork=yes`, and
+`RestrictAddressFamilies=AF_INET` then `none`, as for the ACL watcher, so systemd 239 leaves it no
+AF_UNIX either; D-38). The service sends the list when
 PanelDNS collects them (`collect_account_emails`) and its hash differs from what PanelDNS stored.
 With the switch off the export is removed. Both file locations are unconfirmed until read on the
 lab servers.
@@ -905,8 +910,13 @@ Go's process-wide defaults through the guard: `http.DefaultTransport` (so `http.
 | Name lookups (for every connection above, `--check`'s lookup of PanelDNS, `update-units`) | all | the guard's resolver or the guarded `net.DefaultResolver`; release builds have `CGO_ENABLED=0`, so Go's resolver is the only one |
 | Anything on `http.DefaultClient` or `http.DefaultTransport` | all | replaced by a guarded transport at start (nothing in the agent uses them today) |
 | AXFR fallback (D-33): `dig @127.0.0.1` | `run`, `--check` | a child process, outside the hook; its server is an IP literal, checked against the same guard before `dig` starts |
+| Portal edits pulled and acknowledged, account emails sent (D-36, D-37) | `run` | the PanelDNS client above |
+| Portal edit on a PowerDNS API source: the RRset `REPLACE` (D-36) | `run` | `source.PowerDNS`'s default client, the same as its reads |
+| Zone re-read by the cPanel write-back helper (D-36) | `apply-writebacks` (root) | the configured source; the helper is the agent binary and installs the same guard, from the agent's unit and drop-ins |
+| `whmapi1` (D-36) | `apply-writebacks` (root) | a child process, outside the hook, with no target the agent chooses; its own unit allows only `localhost` (`IPAddressDeny=any`, `IPAddressAllow=localhost`) |
 
-`named-compilezone`, `named -V` (enrol's detection), `setfacl` and `systemctl` open no IP connections;
+`named-compilezone`, `named -V` (enrol's detection), `setfacl` and `systemctl` open no IP connections,
+nor does `export-accounts` (D-37), whose unit has `PrivateNetwork=yes`;
 `--check` run as root and enrol's self-check start the agent binary itself, which installs its own guard.
 
 **Proxies.** `NewHTTPClient` honours `HTTPS_PROXY` and `NO_PROXY` (`http.ProxyFromEnvironment`;
@@ -930,7 +940,10 @@ allow list at start.
 
 **Not covered.** The guard is not a sandbox: code running inside the agent's process could open
 sockets without the hook, and only the kernel filter (cgroup v2) stops that. Child processes are
-not hooked (`dig` is pre-checked, above). Like `IPAddressAllow=`, the allow list is per address,
+not hooked (`dig` is pre-checked, above). `whmapi1`, which the cPanel write-back helper runs as root
+(D-36), talks to cPanel's own services on the server; only its unit's `IPAddressAllow=localhost`
+keeps it there, and on cgroup v1 (EL8's default) systemd doesn't apply that, so nothing does.
+Like `IPAddressAllow=`, the allow list is per address,
 not per port (D-21: a loopback resolver lets the agent reach `127.0.0.1:953`). On Google Cloud the
 resolver is `169.254.169.254`, the metadata server's address, so the drop-in, and with it the
 guard, allows it; limiting resolver-only entries to port 53 would close that, and is not done

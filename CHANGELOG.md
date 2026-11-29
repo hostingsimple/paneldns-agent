@@ -85,6 +85,10 @@ Support on more RHEL-family releases checked: Rocky Linux 8 and 9, AlmaLinux 8 a
   by digest), checks each package's declared dependencies, and proves the rpm refuses CentOS 7.
 - On AlmaLinux 8 and 9 and Rocky Linux 8 and 9 the services are started under systemd as PID 1, and
   a probe reports the sandbox each unit gets (`packaging/ci/test-service.sh`).
+- The same test starts the write-back and account-email helpers' units and checks their sandbox:
+  the accounts helper gets no AF_UNIX on systemd 239 either (its unit now sets the ACL watcher's
+  `AF_INET`-then-`none` pair), and the write-back helper reaches loopback only. CI also runs
+  `systemd-analyze verify` on all seven units.
 - The release's signing steps are scripts (`packaging/repo/check-keys.sh`, `import-keys.sh`,
   `sign-rpms.sh`, `yum-metadata.sh`), and a new CI job runs them and `publish.sh` (release and
   resign mode) against throw-away keys, serves the result over HTTP and installs it with dnf on

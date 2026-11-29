@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -92,5 +93,51 @@ func TestApplyWritebacksRefusesWhenOff(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, writeback.InboxDir, "5.json")); err == nil {
 		t.Fatal("spooled edit kept")
+	}
+}
+
+// TestRootHelperUnitsOnSystemd239 pins what the two root helpers' units need
+// on RHEL 8's systemd 239 (D-38): the accounts helper gets the ACL
+// watcher's AF_INET-then-none pair, because 239 ignores
+// RestrictAddressFamilies=none and would leave AF_UNIX (systemd's private
+// socket) open to a root service; it keeps no network at all. The
+// write-back helper's whmapi1 talks to cPanel's services on this server
+// only, so its unit allows nothing but localhost (D-36, D-39).
+func TestRootHelperUnitsOnSystemd239(t *testing.T) {
+	acc := unitSettings(t, "paneldns-agent-accounts.service")
+	if got := acc["RestrictAddressFamilies"]; !reflect.DeepEqual(got, []string{"AF_INET", "none"}) {
+		t.Errorf("accounts: RestrictAddressFamilies=%q, want AF_INET then none", got)
+	}
+	for k, v := range map[string]string{
+		"User": "root", "ExecStart": "/usr/bin/paneldns-agent export-accounts",
+		"CapabilityBoundingSet": "CAP_DAC_READ_SEARCH CAP_CHOWN", "AmbientCapabilities": "",
+		"NoNewPrivileges": "yes", "ProtectSystem": "strict", "PrivateNetwork": "yes", "IPAddressDeny": "any",
+	} {
+		if len(acc[k]) != 1 || acc[k][0] != v {
+			t.Errorf("accounts: %s=%q, want %q", k, acc[k], v)
+		}
+	}
+	wb := unitSettings(t, "paneldns-agent-writeback.service")
+	for k, v := range map[string]string{
+		"User": "root", "ExecStart": "/usr/bin/paneldns-agent apply-writebacks", "NoNewPrivileges": "yes",
+		"IPAddressDeny": "any", "IPAddressAllow": "localhost",
+	} {
+		if len(wb[k]) != 1 || wb[k][0] != v {
+			t.Errorf("writeback: %s=%q, want %q", k, wb[k], v)
+		}
+	}
+	// No unit of the package may rely on "none" alone.
+	ents, err := os.ReadDir(filepath.Join("..", "..", "packaging", "systemd"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if !strings.HasSuffix(e.Name(), ".service") {
+			continue
+		}
+		raf := unitSettings(t, e.Name())["RestrictAddressFamilies"]
+		if len(raf) > 0 && raf[0] == "none" {
+			t.Errorf("%s: RestrictAddressFamilies=none first, which systemd 239 ignores (D-38)", e.Name())
+		}
 	}
 }
