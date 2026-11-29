@@ -691,7 +691,7 @@ still starts.
 | `SystemCallArchitectures=`, `SystemCallErrorNumber=` | 209 | applied | applied |
 | `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX` (agent) | 211 | applied | applied |
 | `RestrictAddressFamilies=none` (ACL) | `none` 249 | ignored | ignored ("Failed to parse address family"), so AF_UNIX stayed open; **fixed**, below |
-| `IPAddressDeny=`, `IPAddressAllow=` (both; agent drop-in) | 235 | unknown | applied only with the unified (v2) cgroup hierarchy. RHEL 8 boots cgroup v1 by default; systemd then logs "Proceeding WITHOUT firewalling in effect!" once and carries on (v239 `src/core/bpf-firewall.c`: "Not running with unified cgroups, BPF firewalling is not supported") |
+| `IPAddressDeny=`, `IPAddressAllow=` (both; agent drop-in) | 235 | unknown | applied only with the unified (v2) cgroup hierarchy. RHEL 8 boots cgroup v1 by default; systemd then logs "Proceeding WITHOUT firewalling in effect!" once, for the first unit it loads, and carries on (v239 `src/core/ip-address-access.c`; the reason, in `src/core/bpf-firewall.c`: "Not running with unified cgroups, BPF firewalling is not supported") |
 | `LockPersonality=` | 235 | unknown | applied |
 | `MemoryDenyWriteExecute=`, `RestrictRealtime=` | 231 | unknown | applied |
 | `RestrictNamespaces=` | 233 | unknown | applied |

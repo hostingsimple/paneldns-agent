@@ -196,14 +196,15 @@ jobs:
           # can't run on the runner's cgroup v2 kernel, so EL7 is not exercised here.
           for v in ALMA8 ALMA ROCKY8 ROCKY9; do
             eval img=\$${v}_IMAGE
+            c="ci-systemd-$(echo "$v" | tr 'A-Z' 'a-z')"
             echo "::group::$v"
-            printf 'FROM %s\nRUN dnf install -y -q systemd acl util-linux && dnf clean all\nCMD ["/usr/sbin/init"]\n' "$img" > "$RUNNER_TEMP/Dockerfile.$v"
-            docker build -q -t "ci-systemd-$v" -f "$RUNNER_TEMP/Dockerfile.$v" "$RUNNER_TEMP" >/dev/null
-            docker run -d --name "ci-systemd-$v" --privileged --cgroupns=private --tmpfs /run --tmpfs /tmp \
-              -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/ci:/ci:ro" "ci-systemd-$v" >/dev/null
+            printf 'FROM %s\nRUN dnf install -y -q systemd acl util-linux && dnf clean all\nCMD ["/usr/sbin/init"]\n' "$img" > "$RUNNER_TEMP/Dockerfile.$c"
+            docker build -q -t "$c" -f "$RUNNER_TEMP/Dockerfile.$c" "$RUNNER_TEMP" >/dev/null
+            docker run -d --name "$c" --privileged --cgroupns=private --tmpfs /run --tmpfs /tmp \
+              -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/ci:/ci:ro" "$c" >/dev/null
             rc=0
-            docker exec "ci-systemd-$v" sh /ci/test-service.sh /dist || rc=$?
-            docker stop "ci-systemd-$v" >/dev/null
+            docker exec "$c" sh /ci/test-service.sh /dist || rc=$?
+            docker stop "$c" >/dev/null
             echo "::endgroup::"
             [ "$rc" = 0 ] || { echo "test-service.sh failed on $v"; exit "$rc"; }
           done
