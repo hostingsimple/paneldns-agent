@@ -6,6 +6,8 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-11-29
+
 0.1.9 and 0.1.10 are withdrawn; upgrade to 0.1.11. Security hardening of the root helpers and of
 the values passed to the panel; upgrading is recommended for every server.
 
