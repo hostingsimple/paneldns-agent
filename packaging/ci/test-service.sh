@@ -80,6 +80,49 @@ systemctl start paneldns-agent-writeback.path paneldns-agent-accounts.timer
 [ "$(systemctl is-active paneldns-agent-accounts.timer)" = active ] || fail "accounts timer not active"
 systemctl stop paneldns-agent-writeback.path paneldns-agent-accounts.timer
 
+# The agent user, for the checks of what it can read and write (as the agent's own
+# unit runs it: its uid and group, nothing else).
+auid="$(id -u paneldns-agent)" agid="$(id -g paneldns-agent)"
+as_agent() { setpriv --reuid="$auid" --regid="$agid" --clear-groups -- "$@"; }
+st=/var/lib/paneldns-agent
+
+echo "== the write-back helper takes the agent's spooled edit and leaves the result for the agent (D-36)"
+# An edit as the agent spools it: a regular file it owns in writeback/inbox. WRITEBACK is
+# off, so the helper never makes it, but it must still read it, remove it, and write a
+# result to writeback/outbox that the agent can read and remove.
+inbox="$st/writeback/inbox" outbox="$st/writeback/outbox"
+printf '{"id":7,"nonce":"0123456789abcdef0123456789abcdef","zone":"mapped.example","owner":"alice","action":"create","name":"x","type":"A","new":{"name":"x","type":"A","content":"192.0.2.1","ttl":300},"expires_at":%s}' \
+	"$(( $(date +%s) + 3600 ))" > /tmp/wb-7.json
+chmod 0644 /tmp/wb-7.json
+as_agent sh -c 'umask 077 && mkdir -p "$1" && cp /tmp/wb-7.json "$1/7.json.tmp" && mv "$1/7.json.tmp" "$1/7.json"' sh "$inbox" \
+	|| fail "the agent user could not spool an edit"
+systemctl start paneldns-agent-writeback.service || fail "paneldns-agent-writeback failed: $(journalctl -u paneldns-agent-writeback.service --no-pager -o cat | tail -n 5)"
+wait_log paneldns-agent-writeback.service '^apply-writebacks: 1 edits handled'
+journalctl -u paneldns-agent-writeback.service --no-pager -o cat | tail -n 3
+[ ! -e "$inbox/7.json" ] || fail "the spooled edit is still in the inbox"
+[ "$(stat -c %U "$outbox/7.json")" = paneldns-agent ] || fail "result owned by $(stat -c '%U:%G' "$outbox/7.json"), not the agent user"
+as_agent cat "$outbox/7.json" | grep -q '"status":"failed"' || fail "the agent user can't read the result: $(ls -la "$outbox")"
+as_agent rm "$outbox/7.json" || fail "the agent user can't remove the result"
+
+echo "== the accounts helper writes the export, and the agent user can read it but not change it (D-37, D-41)"
+# A cPanel server as export-accounts sees it: the panel's directory and an account file,
+# root's and 0600 as cPanel writes them.
+mkdir -p /usr/local/cpanel /var/cpanel/users
+printf 'PLAN=gold\nCONTACTEMAIL=Alice@Example.com\nIP=192.0.2.1\n' > /var/cpanel/users/alice
+chmod 0600 /var/cpanel/users/alice
+sed -i 's/^ACCOUNT_EMAILS=[a-z]*/ACCOUNT_EMAILS=yes/' /etc/paneldns-agent.conf
+grep -q '^ACCOUNT_EMAILS=yes' /etc/paneldns-agent.conf || fail "test edit not applied"
+systemctl start paneldns-agent-accounts.service || fail "paneldns-agent-accounts could not write the export: $(journalctl -u paneldns-agent-accounts.service --no-pager -o cat | tail -n 5)"
+wait_log paneldns-agent-accounts.service '^export-accounts: 1 accounts'
+journalctl -u paneldns-agent-accounts.service --no-pager -o cat | tail -n 3
+acc="$st/accounts" exp="$st/accounts/account-emails.json"
+[ "$(stat -c '%a %U %G' "$acc")" = "750 root paneldns-agent" ] || fail "accounts directory: $(stat -c '%a %U %G' "$acc")"
+[ "$(stat -c '%a %U %G' "$exp")" = "640 root paneldns-agent" ] || fail "export: $(stat -c '%a %U %G' "$exp")"
+[ "$(as_agent cat "$exp")" = '{"alice":"alice@example.com"}' ] || fail "the agent user can't read the export: $(as_agent cat "$exp" 2>&1)"
+! as_agent sh -c ': >> "$1"' sh "$exp" 2>/dev/null || fail "the agent user can write the export"
+! as_agent touch "$acc/planted" 2>/dev/null || fail "the agent user can create files in $acc"
+[ ! -e "$st/account-emails.json" ] || fail "an export at the 0.1.9 path"
+
 # probe UNIT: replace ExecStart with /ci/sandbox-probe.sh and print what it reports.
 probe() {
 	d="/etc/systemd/system/$1.d"
@@ -109,6 +152,8 @@ want 'CapBnd 0000000000000000' "capability bounding set not empty"
 want 'write /etc denied' "/etc writable (ProtectSystem=strict not applied)"
 want 'write /usr denied' "/usr writable"
 want 'write state ok' "state directory not writable"
+want 'write accounts denied' "the agent can write the accounts helper's directory"
+want 'read accounts ok' "the agent can't read the accounts export in its own sandbox"
 want 'list /home denied' "/home visible (ProtectHome=yes not applied)"
 want 'read rndc.key denied' "/etc/rndc.key readable (InaccessiblePaths= not applied)"
 want 'tcp 127.0.0.1:9 blocked' "loopback reachable (IPAddressDeny= not applied)"
@@ -127,8 +172,10 @@ echo "== the accounts helper's sandbox"
 systemctl reset-failed paneldns-agent-accounts.service 2>/dev/null || true
 probe paneldns-agent-accounts.service
 want 'user root' "export-accounts not running as root"
-want 'CapBnd 0000000000000005' "capability bounding set is not CAP_DAC_READ_SEARCH CAP_CHOWN"
+want 'CapBnd 0000000000000004' "capability bounding set is not CAP_DAC_READ_SEARCH alone"
 want 'write /etc denied' "/etc writable"
+want 'write state denied' "the accounts helper can write the agent's state directory (ReadWritePaths= wider than accounts/)"
+want 'write accounts ok' "the accounts helper can't write its own directory"
 want 'unix socket denied' "AF_UNIX allowed: the accounts helper could reach systemd (RestrictAddressFamilies= not applied)"
 
 echo "== the write-back helper's sandbox"
@@ -139,6 +186,7 @@ want 'user root' "apply-writebacks not running as root"
 # port refuses at once), everything else is denied (D-36).
 want 'tcp 127.0.0.1:9 refused' "loopback not reachable for whmapi1 (IPAddressAllow=localhost not applied)"
 
-rm -f /etc/rndc.key
+rm -f /etc/rndc.key /tmp/wb-7.json
+rm -rf /usr/local/cpanel /var/cpanel
 rpm -e paneldns-agent
 echo "OK: services on $(. /etc/os-release && echo "$PRETTY_NAME")"
