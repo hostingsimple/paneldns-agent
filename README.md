@@ -44,7 +44,7 @@ yet and the network sandbox needs cgroup v2 (see [`docs/INSTALL.md`](docs/INSTAL
    view, the first five zones read and hashed, zones the agent can't read, the owner file,
    PanelDNS reachability, certificate, key, IP allowlist, clock skew, version, and whether this
    server's systemd applies the unit's sandbox (systemd 239 or later; cgroup v2 for the address
-   deny list). It exits 1 on any failure. `--check --zone example.com` prints one zone's canonical text and hash;
+   deny list), and the agent's own address guard with what it allows. It exits 1 on any failure. `--check --zone example.com` prints one zone's canonical text and hash;
    `--json` gives the report as JSON. Run as root, it re-runs itself as `paneldns-agent`, so it
    shows the service's own access. `--upload` also sends the report to PanelDNS (the server's
    page, **Self-check**), where **Request a self-check** asks the running service for one.
@@ -88,6 +88,13 @@ including the canonical zone text and content hash, in [`docs/PROTOCOL.md`](docs
   (`paneldns-agent update-units`). The sandbox needs systemd 239 or later, and the address deny
   list needs cgroup v2, which RHEL 8 doesn't use by default; `--check` warns where it doesn't
   apply ([`docs/DECISIONS.md`](docs/DECISIONS.md) D-38).
+- The agent also enforces the deny list itself, whatever the host's systemd and cgroup setup: every
+  connection it makes (to PanelDNS, the PowerDNS API, its name servers) is checked by a
+  `net.Dialer` `Control` hook on the resolved address at connect time, so a name that resolves or
+  rebinds to loopback, link-local or a private address is refused. It allows back exactly the
+  unit's `IPAddressAllow=` (enrol's drop-in and any of your own). With `HTTPS_PROXY` set, the
+  proxy's address is what is checked. `--check` reports the guard and its allow list
+  ([`docs/DECISIONS.md`](docs/DECISIONS.md) D-39).
 - The agent itself never runs as root. The one root piece is the ACL watcher's oneshot
   `paneldns-agent-acl.service` (`fix-acls`): it only adds the agent's read entry and the read bit
   of the mask on the files and directories enrol planned, never on key files, never lowering a

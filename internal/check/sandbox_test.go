@@ -3,8 +3,11 @@ package check
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"strings"
 	"testing"
+
+	"github.com/hostingsimple/paneldns-agent/internal/netguard"
 )
 
 func TestSystemdVersion(t *testing.T) {
@@ -59,4 +62,33 @@ func TestCheckSandbox(t *testing.T) {
 			t.Fatalf("an unknown systemd must not fail --check")
 		}
 	})
+}
+
+// D-39: --check says the in-process guard is active, next to the cgroup v1
+// warning that systemd's own filter doesn't apply.
+func TestCheckGuard(t *testing.T) {
+	env := baseEnv(t)
+	env.SystemdVersion = func() (string, error) { return "systemd 239 (239-82.el8)", nil }
+	env.CgroupUnified = func() (bool, error) { return false, nil }
+	g := netguard.New(netip.MustParsePrefix("127.0.0.53/32"), netip.MustParsePrefix("10.0.0.2/32"))
+	g.From = []string{"/etc/systemd/system/paneldns-agent.service.d/10-paneldns-network.conf"}
+	env.Guard = g
+	r := Run(context.Background(), env)
+	if got := messages(r, Warn); !strings.Contains(got, "IPAddressDeny= is ignored") || !strings.Contains(got, "address guard still refuses them") {
+		t.Fatalf("cgroup v1 warning:\n%s", got)
+	}
+	if got := messages(r, OK); !strings.Contains(got, "address guard active in the agent") || !strings.Contains(got, "except 127.0.0.53/32 10.0.0.2/32 (IPAddressAllow= in /etc/systemd/system/paneldns-agent.service.d/10-paneldns-network.conf)") {
+		t.Fatalf("guard line:\n%s", got)
+	}
+
+	env.Guard = netguard.New()
+	if got := messages(Run(context.Background(), env), OK); !strings.Contains(got, "the unit allows none of them back") {
+		t.Fatalf("empty allow list:\n%s", got)
+	}
+	allowAll := netguard.New(netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0"))
+	allowAll.Warnings = []string{"x.conf: IPAddressAllow=bogus ignored"}
+	env.Guard = allowAll
+	if got := messages(Run(context.Background(), env), Warn); !strings.Contains(got, "allows every address") || !strings.Contains(got, "bogus") {
+		t.Fatalf("allow any:\n%s", got)
+	}
 }

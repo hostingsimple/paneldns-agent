@@ -48,9 +48,10 @@ The package installs and runs on EL8 (systemd 239), but two things stand in the 
   packages. Don't work around this with `gpgcheck=0`. EL8 is installable from the repository once
   the packages are also signed with a key EL8's rpm can read.
 - **The network deny list needs cgroup v2.** RHEL 8 boots with cgroup v1, where systemd silently
-  skips the unit's `IPAddressDeny=`, so the agent could reach loopback (rndc), link-local (cloud
-  metadata) and private addresses. `paneldns-agent --check` warns about this. Switch to cgroup v2
-  and reboot:
+  skips the unit's `IPAddressDeny=`. The agent refuses those addresses itself (loopback and rndc,
+  link-local and cloud metadata, private ranges; D-39), so its own connections stay within the
+  unit's rules, but nothing in the kernel enforces them. `paneldns-agent --check` warns about
+  this. To have the kernel enforce the list too, switch to cgroup v2 and reboot:
 
   ```sh
   sudo grubby --update-kernel=ALL --args=systemd.unified_cgroup_hierarchy=1
@@ -149,6 +150,21 @@ restarting the agent. If the server's resolver changes later (a new DHCP lease o
 agent can't resolve PanelDNS and `--check` says the drop-ins are out of date; run
 `sudo paneldns-agent update-units && sudo systemctl restart paneldns-agent` (`fix-acls` run by
 hand rewrites them too).
+
+The agent applies the same rule itself (D-39): it reads `IPAddressAllow=` from the unit and its
+drop-ins when it starts, as systemd does, and refuses any other connection into a denied range,
+also on hosts where systemd's filter doesn't apply (cgroup v1). An address you need to add
+yourself goes in a drop-in of your own, for example
+`/etc/systemd/system/paneldns-agent.service.d/30-local.conf` with `[Service]` and
+`IPAddressAllow=10.1.2.3`; enrol and `update-units` leave it alone. Restart the agent after
+changing it. `--check` lists what the guard allows and from which files.
+
+**Through a proxy.** To reach PanelDNS through an HTTPS proxy, set it for the service in a drop-in
+(`[Service]`, `Environment=HTTPS_PROXY=http://proxy.example.net:3128`, and `NO_PROXY=` if needed).
+The agent checks the address of the proxy, the one it connects to: a proxy on a private or loopback
+address needs an `IPAddressAllow=` for that address as above. The proxy resolves PanelDNS's name
+itself; TLS runs end to end and the certificate is still verified. The PowerDNS API is never
+reached through a proxy.
 
 With `--no-acl` or `--no-start`, enrol writes the drop-ins but doesn't enable the watcher; enable
 it with `systemctl enable --now paneldns-agent-acl.path`. If a burst of changes ever trips its

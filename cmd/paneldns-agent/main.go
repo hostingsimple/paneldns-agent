@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/hostingsimple/paneldns-agent/internal/netguard"
 	"github.com/hostingsimple/paneldns-agent/internal/version"
 )
 
@@ -29,6 +30,10 @@ every user of the server while enrol runs.
 `
 
 func main() {
+	// D-39: every connection this process makes is checked against the
+	// unit's denied ranges and its drop-ins' IPAddressAllow=, whether or not
+	// systemd's own IP firewall applies on this host (cgroup v1, D-38).
+	netguard.Install(netguard.FromUnit(""))
 	os.Exit(realMain(os.Args[1:], os.Stdout, os.Stderr))
 }
 

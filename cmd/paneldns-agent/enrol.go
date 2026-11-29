@@ -13,6 +13,7 @@ import (
 
 	"github.com/hostingsimple/paneldns-agent/internal/config"
 	"github.com/hostingsimple/paneldns-agent/internal/enrol"
+	"github.com/hostingsimple/paneldns-agent/internal/netguard"
 )
 
 // stdin is replaced in tests.
@@ -34,6 +35,11 @@ func cmdEnrol(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "paneldns-agent enrol:", err)
 		return 1
 	}
+	// Enrol runs before the network drop-in exists: its connections may
+	// also use the addresses the drop-in will allow (the resolvers, and
+	// PanelDNS's own when they are in a denied range), and nothing else
+	// in a denied range (D-39).
+	netguard.Install(netguard.Current().With(prefixes(networkAllow(config.Config{URL: strings.TrimRight(*url, "/")}))...))
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	_, err = enrol.Run(ctx, enrol.Options{

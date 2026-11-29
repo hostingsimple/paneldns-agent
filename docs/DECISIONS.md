@@ -767,3 +767,118 @@ June 2024.
 
 **Residual risk.** On EL8 with cgroup v1 the agent can reach loopback, link-local and private
 addresses until the host moves to cgroup v2. `--check` says so on every run, but nothing enforces it.
+
+**Update (D-39).** The agent now checks every address it connects to itself, against the same deny
+list and the unit's `IPAddressAllow=`, so on EL8 with cgroup v1 its own connections are refused as
+the unit intends. The kernel-level filter still needs cgroup v2; D-39 lists what the in-process
+check does not cover.
+
+## D-39 The agent refuses denied addresses itself (7.9)
+
+**Problem** (D-38). The unit's `IPAddressDeny=` (D-21) is enforced by systemd's BPF firewall, which
+needs the unified (v2) cgroup hierarchy. On RHEL 8's default cgroup v1 it does nothing, without an
+error, so the agent could reach rndc on loopback, a cloud metadata service on `169.254.169.254` and
+the LAN. Only a check inside the agent holds whatever the host's systemd and cgroup setup.
+
+**Decision.** `internal/netguard` holds the deny list and the check. Every connection the agent
+makes is dialled by a `net.Dialer` whose `Control` hook is the guard's. Go calls `Control` "after
+creating the network connection but before actually dialing", with the network as `tcp4`, `tcp6`,
+`udp4` or `udp6` (`go doc net.Dialer`: "Network and address parameters passed to Control function
+are not necessarily the ones passed to Dial"; `src/net/sock_posix.go` passes the remote address's
+string, an IP literal and port). So the check runs on the address actually being connected to,
+after name resolution and for each address tried: a name that resolves, or later rebinds, into a
+denied range is refused at connect time, and the dialer goes on to the name's next address. A
+refusal is a `*netguard.RefusedError` (`errors.Is(err, netguard.ErrRefused)`); the API client
+reports it as a transport error and backs off as for any other.
+
+- **Denied:** the unit's list (`localhost`, `link-local`, `multicast`, RFC 1918, RFC 6598,
+  `fc00::/7`, the keywords expanded as `systemd.resource-control(5)` defines them). It is the one
+  copy: `cmd/paneldns-agent` takes `deniedNets` from `netguard.UnitDenied()`, and a test keeps it
+  equal to the packaged unit's `IPAddressDeny=`. The guard also refuses what a check on the dialled
+  address would otherwise miss but the kernel filter catches after the kernel's rewrite:
+  `0.0.0.0/8` and `::` (Linux connects them to the host itself), the rest of `::/96` (deprecated
+  IPv4-compatible forms such as `::127.0.0.1`), and all of `fe80::/10` (systemd's keyword covers
+  `fe80::/64`). IPv4-mapped IPv6 addresses (`::ffff:127.0.0.1`) are unmapped first and IPv6 zones
+  dropped; a NAT64 address in `64:ff9b::/96` (RFC 6052) is refused when the IPv4 address it
+  carries is. Enrol's drop-in logic uses the guard's list too, so anything the guard refuses that
+  this server needs is written into `10-paneldns-network.conf`.
+- **Allowed back:** exactly what systemd would allow, read from the files systemd reads: the unit
+  file and its `paneldns-agent.service.d/*.conf` drop-ins on systemd's system unit load path
+  (`/etc/systemd/system.control`, `/run/systemd/system.control`, `/run/systemd/transient`,
+  `/etc/systemd/system`, `/run/systemd/system`, `/usr/lib/systemd/system` and the rest of
+  `systemd.unit(5)`'s table, plus `/lib/systemd/system`). Drop-ins apply in file-name order, a file
+  in a higher directory hides one of the same name lower down, only `IPAddressAllow=` in
+  `[Service]` counts, an empty assignment resets the list, and addresses, prefixes and the four
+  keywords are understood. In practice that is `10-paneldns-network.conf`, which enrol and
+  `update-units` write (the PowerDNS API, the resolvers, PanelDNS's own private addresses), plus
+  anything an administrator adds in another drop-in or with `systemctl set-property`, which
+  systemd would honour as well. An unreadable directory or a bad entry is skipped and reported by
+  `--check` and the service's log. The list is read once at start, as systemd applies a changed
+  drop-in only on restart.
+- **Enrol** runs before the drop-in exists. Its guard adds what it is about to write for the URL
+  being enrolled (`networkAllow`: the resolvers in `/etc/resolv.conf` and PanelDNS's addresses in a
+  denied range), so the enrolment request reaches a PanelDNS on the LAN and nothing else in a
+  denied range. `networkAllow`'s own lookup of the PanelDNS host goes through Go's resolver with the
+  installed guard plus the resolvers it is about to allow, so `update-units` can repair a drop-in
+  after a resolver change.
+
+**Where the hook is.** `netguard.Install` runs first in `main`, for every command, and also routes
+Go's process-wide defaults through the guard: `http.DefaultTransport` (so `http.Get`, and any
+`http.Client` without its own transport, are checked) and `net.DefaultResolver` (`PreferGo`, and a
+`Dial` through the guard; Go gives `Resolver.Dial` "a literal IP address and not a host name",
+`go doc net.Resolver`). The dial sites:
+
+| Connection | Command | How it is checked |
+|---|---|---|
+| PanelDNS ingest API: heartbeat, inventory, zones, deletions, epoch, key rotation and its probe, the requested self-check upload | `run` | `protocol.NewHTTPClient`: `netguard.Transport`, guarded `DialContext` |
+| Heartbeat and `--upload` | `--check` | the same client |
+| Enrolment request | `enrol` | the same client (enrol's default when no client is given) |
+| PowerDNS HTTP API on loopback | `run`, `--check` | `source.PowerDNS`'s default client: `netguard.Transport(nil)`, never a proxy |
+| Name lookups (for every connection above, `--check`'s lookup of PanelDNS, `update-units`) | all | the guard's resolver or the guarded `net.DefaultResolver`; release builds have `CGO_ENABLED=0`, so Go's resolver is the only one |
+| Anything on `http.DefaultClient` or `http.DefaultTransport` | all | replaced by a guarded transport at start (nothing in the agent uses them today) |
+| AXFR fallback (D-33): `dig @127.0.0.1` | `run`, `--check` | a child process, outside the hook; its server is an IP literal, checked against the same guard before `dig` starts |
+
+`named-compilezone`, `named -V` (enrol's detection), `setfacl` and `systemctl` open no IP connections;
+`--check` run as root and enrol's self-check start the agent binary itself, which installs its own guard.
+
+**Proxies.** `NewHTTPClient` honours `HTTPS_PROXY` and `NO_PROXY` (`http.ProxyFromEnvironment`;
+the unit sets none, an administrator can with `Environment=` in a drop-in). With a proxy the one
+connection the agent makes is to the proxy, and that is what the guard checks: a proxy in a denied
+range (a LAN squid) needs `IPAddressAllow=` for its address in a local drop-in, as it would for
+systemd's filter. The proxy resolves PanelDNS's name and connects onward itself, so the agent can't
+check where the name leads; a PanelDNS URL with an IP literal is checked before the proxy is used.
+TLS still runs end to end through `CONNECT`, with the certificate verified and no redirects
+followed, so a proxy can't make the agent talk to anything but a server holding a valid
+certificate for PanelDNS's name. Go never proxies a request for `localhost` or a loopback address.
+The PowerDNS client has no proxy at all: its read-write `X-API-Key` must not leave the host.
+
+**`--check`** reports the guard (under "service"): active, and the addresses the unit allows back
+with the files they come from; a warning when the allow list covers every address
+(`IPAddressAllow=any`), and one for each skipped drop-in entry. On cgroup v1 the D-38 warning
+stays, and now says the agent's own guard still refuses those addresses. `--check` run as root
+re-runs as the agent user (D-34), outside the unit; with the guard its network view matches the
+service's, so a resolver the drop-in doesn't allow fails the lookup there too. `run` logs the
+allow list at start.
+
+**Not covered.** The guard is not a sandbox: code running inside the agent's process could open
+sockets without the hook, and only the kernel filter (cgroup v2) stops that. Child processes are
+not hooked (`dig` is pre-checked, above). Like `IPAddressAllow=`, the allow list is per address,
+not per port (D-21: a loopback resolver lets the agent reach `127.0.0.1:953`). On Google Cloud the
+resolver is `169.254.169.254`, the metadata server's address, so the drop-in, and with it the
+guard, allows it; limiting resolver-only entries to port 53 would close that, and is not done
+here. A cgo build using the system resolver (not the release builds) would bypass the resolver
+hook for lookups, though not for the connections that follow.
+
+**Tests.** `internal/netguard`: refusals for loopback, `169.254.169.254`, RFC 1918, RFC 6598,
+multicast, `0.0.0.0`, `::1`, `::`, `fe80::` with and without a zone, IPv4-mapped,
+IPv4-compatible and NAT64 forms; public IPv4, IPv6 and mapped addresses allowed; listed addresses
+allowed and their neighbours refused; real dials to a listener on `127.0.0.1` and `::1` refused
+with no connection accepted, then accepted once listed; the resolver's name server dial refused;
+the drop-in reader against systemd's precedence rules. `internal/protocol/guard_test.go`: the real
+`NewHTTPClient` against a TLS server on loopback is refused before the server accepts a connection
+(heartbeat and enrol), and connects once loopback is allowed; a loopback proxy is refused, a
+denied IP-literal target behind an allowed proxy is refused, an allowed proxy is connected to;
+`http.Get` is refused after `Install`. Taking the hook out (`control` returning nil), or building
+the client without the guarded transport, makes those tests fail. `internal/integration` (CI, a
+real PowerDNS on `127.0.0.1:8081`): the PowerDNS reader is refused with no allowance and lists
+zones with the address allowed.

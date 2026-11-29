@@ -11,12 +11,14 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/hostingsimple/paneldns-agent/internal/config"
 	"github.com/hostingsimple/paneldns-agent/internal/engine"
 	"github.com/hostingsimple/paneldns-agent/internal/host"
+	"github.com/hostingsimple/paneldns-agent/internal/netguard"
 	"github.com/hostingsimple/paneldns-agent/internal/protocol"
 	"github.com/hostingsimple/paneldns-agent/internal/source"
 	"github.com/hostingsimple/paneldns-agent/internal/state"
@@ -152,6 +154,7 @@ func cmdRun(args []string, stderr io.Writer) int {
 	}
 	a.log.Info("starting", "version", version.Version, "source", a.src.Kind(), "url", a.cfg.URL,
 		"source_id", a.id.SourceID, "interval", a.cfg.Interval, "resync", a.cfg.Resync)
+	logGuard(a.log)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	if err := a.engine(keyPending).Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
@@ -160,4 +163,18 @@ func cmdRun(args []string, stderr io.Writer) int {
 	}
 	a.log.Info("stopped")
 	return 0
+}
+
+// logGuard logs the address guard's allow list (D-39).
+func logGuard(log *slog.Logger) {
+	g := netguard.Current()
+	allowed := []string{}
+	for _, p := range g.Allowed() {
+		allowed = append(allowed, p.String())
+	}
+	log.Info("address guard active: loopback, link-local, multicast, private and shared addresses refused unless allowed",
+		"allowed", strings.Join(allowed, " "), "from", strings.Join(g.From, " "))
+	for _, w := range g.Warnings {
+		log.Warn("address guard", "warning", w)
+	}
 }

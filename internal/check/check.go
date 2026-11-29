@@ -23,6 +23,7 @@ import (
 	"github.com/hostingsimple/paneldns-agent/internal/config"
 	"github.com/hostingsimple/paneldns-agent/internal/engine"
 	"github.com/hostingsimple/paneldns-agent/internal/filter"
+	"github.com/hostingsimple/paneldns-agent/internal/netguard"
 	"github.com/hostingsimple/paneldns-agent/internal/owners"
 	"github.com/hostingsimple/paneldns-agent/internal/protocol"
 	"github.com/hostingsimple/paneldns-agent/internal/source"
@@ -154,9 +155,12 @@ type Env struct {
 	// IP firewall (IPAddressDeny=) needs. nil skips the check (D-38).
 	SystemdVersion func() (string, error)
 	CgroupUnified  func() (bool, error)
-	Zone           string // --zone
-	Sample         int    // zones read and parsed (default 5)
-	Now            func() time.Time
+	// Guard is the in-process address guard this process runs with
+	// (D-39); nil skips its report.
+	Guard  *netguard.Guard
+	Zone   string // --zone
+	Sample int    // zones read and parsed (default 5)
+	Now    func() time.Time
 }
 
 // Run performs the checks.
@@ -182,6 +186,7 @@ func Run(ctx context.Context, env Env) *Result {
 	checkACLWatcher(r, env, listing)
 	checkUnitDropIns(r, env, cfg, listing)
 	checkSandbox(r, env)
+	checkGuard(r, env)
 	checkOwners(r, env, listing)
 	checkLastRun(r, env)
 	checkServer(ctx, r, env, cfg, listing)

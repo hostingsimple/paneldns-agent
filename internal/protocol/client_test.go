@@ -11,11 +11,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/hostingsimple/paneldns-agent/internal/netguard"
 )
 
 type memSeq struct {
@@ -217,6 +220,9 @@ func TestTransportErrorsAndHTTPS(t *testing.T) {
 	if _, err := c.Heartbeat(context.Background(), &HeartbeatRequest{}); err == nil || !strings.Contains(err.Error(), "only https") {
 		t.Fatalf("http accepted: %v", err)
 	}
+	// Loopback is allowed here so the connections get as far as the
+	// closed port and TLS (D-39; guard_test.go has the refusals).
+	defer netguard.Swap(netguard.New(netip.MustParsePrefix("127.0.0.0/8"), netip.MustParsePrefix("::1/128")))()
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	url := srv.URL
 	srv.Close()

@@ -14,6 +14,7 @@ import (
 
 	"github.com/hostingsimple/paneldns-agent/internal/config"
 	"github.com/hostingsimple/paneldns-agent/internal/enrol"
+	"github.com/hostingsimple/paneldns-agent/internal/netguard"
 )
 
 func TestFixACLsRefusesNonRoot(t *testing.T) {
@@ -36,7 +37,7 @@ func withUnits(t *testing.T) (calls *[]string) {
 	oldN, oldH, oldL := agentNetDropIn, agentHomeDropIn, lookupHost
 	agentNetDropIn = filepath.Join(dir, "paneldns-agent.service.d", "10-paneldns-network.conf")
 	agentHomeDropIn = filepath.Join(dir, "paneldns-agent.service.d", "20-paneldns-home.conf")
-	lookupHost = func(string) ([]netip.Addr, error) { return nil, errors.New("no lookups in tests") }
+	lookupHost = func(*netguard.Guard, string) ([]netip.Addr, error) { return nil, errors.New("no lookups in tests") }
 	t.Cleanup(func() { agentNetDropIn, agentHomeDropIn, lookupHost = oldN, oldH, oldL })
 	unitsSupported = true
 	calls = &[]string{}

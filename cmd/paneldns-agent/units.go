@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/hostingsimple/paneldns-agent/internal/config"
 	"github.com/hostingsimple/paneldns-agent/internal/enrol"
+	"github.com/hostingsimple/paneldns-agent/internal/netguard"
 	"github.com/hostingsimple/paneldns-agent/internal/state"
 )
 
@@ -37,26 +37,14 @@ var (
 )
 
 // deniedNets mirrors IPAddressDeny= in packaging/systemd/paneldns-agent.service
-// (a test keeps them equal): systemd's localhost, link-local and multicast,
-// RFC 1918, shared address space (RFC 6598) and IPv6 unique local addresses.
-var deniedNets = []netip.Prefix{
-	netip.MustParsePrefix("127.0.0.0/8"), netip.MustParsePrefix("::1/128"),
-	netip.MustParsePrefix("169.254.0.0/16"), netip.MustParsePrefix("fe80::/64"),
-	netip.MustParsePrefix("224.0.0.0/4"), netip.MustParsePrefix("ff00::/8"),
-	netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("172.16.0.0/12"),
-	netip.MustParsePrefix("192.168.0.0/16"), netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("fc00::/7"),
-}
+// (a test keeps them equal). The list itself lives in internal/netguard,
+// which the agent's in-process address guard uses too (D-39).
+var deniedNets = netguard.UnitDenied()
 
-func denied(a netip.Addr) bool {
-	a = a.Unmap().WithZone("")
-	for _, p := range deniedNets {
-		if p.Contains(a) {
-			return true
-		}
-	}
-	return false
-}
+// denied reports whether the agent can't reach a unless the drop-in allows
+// it: the unit denies it, or the in-process guard refuses it (the guard's
+// list is the unit's plus 0.0.0.0/8, ::/96 and the rest of fe80::/10).
+func denied(a netip.Addr) bool { return netguard.Denied(a) }
 
 // keepAllowed (update-units --offline) keeps every address the installed
 // network drop-in allows that is still in a denied range, so a run without
@@ -64,11 +52,13 @@ func denied(a netip.Addr) bool {
 var keepAllowed bool
 
 // lookupHost resolves the PanelDNS host name for the drop-in (root, outside
-// the unit's sandbox); replaced in tests.
-var lookupHost = func(host string) ([]netip.Addr, error) {
+// the unit's sandbox) with Go's resolver, its name server connections
+// checked by g (the installed guard plus the resolvers the drop-in is about
+// to allow); replaced in tests.
+var lookupHost = func(g *netguard.Guard, host string) ([]netip.Addr, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	return g.Resolver().LookupNetIP(ctx, "ip", host)
 }
 
 // networkAllow lists the addresses in a denied range the unit must allow:
@@ -125,10 +115,21 @@ func networkAllow(cfg config.Config) []string {
 	if u, err := url.Parse(cfg.URL); err == nil && u.Hostname() != "" {
 		if a, err := netip.ParseAddr(u.Hostname()); err == nil {
 			add(a)
-		} else if addrs, err := lookupHost(u.Hostname()); err == nil {
+		} else if addrs, err := lookupHost(netguard.Current().With(prefixes(out)...), u.Hostname()); err == nil {
 			for _, a := range addrs {
 				add(a)
 			}
+		}
+	}
+	return out
+}
+
+// prefixes turns networkAllow's addresses into single-address prefixes.
+func prefixes(addrs []string) []netip.Prefix {
+	var out []netip.Prefix
+	for _, s := range addrs {
+		if a, err := netip.ParseAddr(s); err == nil {
+			out = append(out, netip.PrefixFrom(a, a.BitLen()))
 		}
 	}
 	return out
@@ -232,7 +233,7 @@ func cmdUpdateUnits(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if *offline {
-		lookupHost = func(string) ([]netip.Addr, error) { return nil, errors.New("offline") }
+		lookupHost = func(*netguard.Guard, string) ([]netip.Addr, error) { return nil, errors.New("offline") }
 		keepAllowed = true
 	}
 	if err := updateUnits(cfg, nil, stdout, true); err != nil {

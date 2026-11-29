@@ -13,6 +13,7 @@ import (
 
 	"github.com/hostingsimple/paneldns-agent/internal/config"
 	"github.com/hostingsimple/paneldns-agent/internal/enrol"
+	"github.com/hostingsimple/paneldns-agent/internal/netguard"
 )
 
 // deniedNets must be what the packaged unit denies, or enrol would leave a
@@ -65,8 +66,18 @@ search example.com
 	oldL := lookupHost
 	defer func() { lookupHost = oldL }()
 	var asked []string
-	lookupHost = func(h string) ([]netip.Addr, error) {
+	lookupHost = func(g *netguard.Guard, h string) ([]netip.Addr, error) {
 		asked = append(asked, h)
+		// The lookup may use the resolvers the drop-in is about to allow,
+		// and nothing else in a denied range (D-39).
+		for _, ok := range []string{"127.0.0.53:53", "10.0.0.2:53", "[fe80::1%eth0]:53", "[::1]:53"} {
+			if err := g.Check("udp", ok); err != nil {
+				t.Errorf("lookup can't use %s: %v", ok, err)
+			}
+		}
+		if g.Check("udp", "127.0.0.1:53") == nil {
+			t.Error("lookup may use 127.0.0.1, which no resolver names")
+		}
 		return []netip.Addr{netip.MustParseAddr("192.168.1.5"), netip.MustParseAddr("203.0.113.9")}, nil
 	}
 	cfg := config.Defaults()
@@ -80,7 +91,9 @@ search example.com
 	}
 	// A public resolver and a public PanelDNS need no drop-in.
 	os.WriteFile(filepath.Join(dir, "etc", "resolv.conf"), []byte("nameserver 9.9.9.9\n"), 0o644)
-	lookupHost = func(string) ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("203.0.113.9")}, nil }
+	lookupHost = func(*netguard.Guard, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("203.0.113.9")}, nil
+	}
 	cfg.ZoneSource = config.SourceBIND
 	if got := networkAllow(cfg); len(got) != 0 {
 		t.Fatalf("allow %v", got)
@@ -167,7 +180,7 @@ func TestNetworkAllowOffline(t *testing.T) {
 	defer func() { keepAllowed = false }()
 	cfg := config.Defaults()
 	cfg.URL = "https://paneldns.lan.example"
-	lookupHost = func(string) ([]netip.Addr, error) { return nil, errors.New("offline") }
+	lookupHost = func(*netguard.Guard, string) ([]netip.Addr, error) { return nil, errors.New("offline") }
 	got := networkAllow(cfg)
 	if want := []string{"10.0.20.253", "127.0.0.53", "192.168.1.5"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("allow %v, want %v", got, want)
