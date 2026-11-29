@@ -61,18 +61,18 @@ systemctl stop paneldns-agent-acl.path
 # The root helpers of D-36 and D-37 (both switched off in the shipped config):
 # their sandbox must set up on systemd 239 too, and each helper says it did nothing.
 echo "== paneldns-agent-accounts.service: the sandbox is set up and export-accounts runs"
-systemctl start paneldns-agent-accounts.service 2>/dev/null || true
-code="$(show paneldns-agent-accounts.service ExecMainCode)" status="$(show paneldns-agent-accounts.service ExecMainStatus)"
+# A oneshot that succeeds is unloaded at once, so its ExecMain* properties are gone:
+# the start's own result says whether the sandbox was set up (2xx fails the start).
+systemctl start paneldns-agent-accounts.service || fail "paneldns-agent-accounts failed to start: $(journalctl -u paneldns-agent-accounts.service --no-pager -o cat | tail -n 5)"
+wait_log paneldns-agent-accounts.service '^export-accounts: ACCOUNT_EMAILS is off'
 journalctl -u paneldns-agent-accounts.service --no-pager -o cat | tail -n 4
-[ "$code" = 1 ] && [ "$status" = 0 ] || fail "paneldns-agent-accounts exited code=$code status=$status"
-journalctl -u paneldns-agent-accounts.service --no-pager -o cat | grep -q '^export-accounts: ACCOUNT_EMAILS is off' || fail "export-accounts' own message is missing"
 
 echo "== paneldns-agent-writeback.service: the sandbox is set up and apply-writebacks runs"
-systemctl start paneldns-agent-writeback.service 2>/dev/null || true
-code="$(show paneldns-agent-writeback.service ExecMainCode)" status="$(show paneldns-agent-writeback.service ExecMainStatus)"
+# A oneshot that succeeds is unloaded at once, so its ExecMain* properties are gone:
+# the start's own result says whether the sandbox was set up (2xx fails the start).
+systemctl start paneldns-agent-writeback.service || fail "paneldns-agent-writeback failed to start: $(journalctl -u paneldns-agent-writeback.service --no-pager -o cat | tail -n 5)"
+wait_log paneldns-agent-writeback.service '^apply-writebacks: 0 edits handled'
 journalctl -u paneldns-agent-writeback.service --no-pager -o cat | tail -n 4
-[ "$code" = 1 ] && [ "$status" = 0 ] || fail "paneldns-agent-writeback exited code=$code status=$status"
-journalctl -u paneldns-agent-writeback.service --no-pager -o cat | grep -q '^apply-writebacks: 0 edits handled' || fail "apply-writebacks' own message is missing"
 
 echo "== paneldns-agent-writeback.path and paneldns-agent-accounts.timer start"
 systemctl start paneldns-agent-writeback.path paneldns-agent-accounts.timer
