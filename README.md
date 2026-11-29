@@ -20,10 +20,10 @@ and compare the result with the published packages.
 Signed `.deb` and `.rpm` packages come from `https://packages.paneldns.com`; see
 [`docs/INSTALL.md`](docs/INSTALL.md). Signing key fingerprints: `gpg.key` (Ed25519; `.deb`, APT,
 `SHA256SUMS`) `AAE3 B3B1 258C AAB0 ED1A  E1C3 697D 46A6 32CB 9283`, and `gpg-rsa.key` (RSA; `.rpm`
-and YUM metadata, from the next release) `727B 68E4 EF86 2694 0BD8  FEE1 802A 6630 0367 7AAB`.
+and YUM metadata, from 0.1.9) `727B 68E4 EF86 2694 0BD8  FEE1 802A 6630 0367 7AAB`.
 
 On the RHEL family the agent needs systemd 239 or later. RHEL, Rocky Linux and AlmaLinux 9 install
-from the repository, and EL8 does too from the next release, whose rpms are signed with the RSA
+from the repository, and EL8 does too from 0.1.9, whose rpms are signed with the RSA
 key that EL8's rpm can read (D-40); on EL8 the network sandbox needs cgroup v2 (see
 [`docs/INSTALL.md`](docs/INSTALL.md)). EL7 (CentOS 7) is not supported, and the rpm refuses to
 install there.
