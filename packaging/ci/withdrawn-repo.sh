@@ -121,7 +121,7 @@ docker run --rm --network host -v "$work:/w:ro" "$ALMA_IMAGE" sh -eu -c '
 
 echo "== apt on Debian"
 docker run --rm --network host -v "$work:/w:ro" "$DEBIAN_IMAGE" sh -eu -c '
-	cp /w/ed.asc /usr/share/keyrings/paneldns.asc
+	install -m 0644 /w/ed.asc /usr/share/keyrings/paneldns.asc
 	echo "deb [signed-by=/usr/share/keyrings/paneldns.asc] http://127.0.0.1:8081/apt stable main" > /etc/apt/sources.list.d/paneldns.list
 	apt-get update -qq
 	apt-cache madison paneldns-agent | tee /tmp/list.txt
