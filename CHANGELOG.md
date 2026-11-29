@@ -7,7 +7,18 @@ All notable changes to this project are listed here. The format follows
 ## [Unreleased]
 
 Support on more RHEL-family releases checked: Rocky Linux 8 and 9, AlmaLinux 8 and 9, CentOS 7
-(D-38).
+(D-38). RHEL 8, Rocky Linux 8 and AlmaLinux 8 install from the repository from this release
+(D-40).
+
+### Added
+
+- **The `.rpm` packages are signed with an RSA key, so EL8 can install from the repository.**
+  RHEL 8's rpm 4.14 can't read the Ed25519 key or its signatures. The rpms are now signed with a
+  second key, `https://packages.paneldns.com/gpg-rsa.key` (RSA 4096, fingerprint
+  `727B 68E4 EF86 2694 0BD8  FEE1 802A 6630 0367 7AAB`), and `repomd.xml.asc` carries an RSA and
+  an Ed25519 signature. The `.deb` packages, the APT metadata and `SHA256SUMS` stay on the
+  Ed25519 key. `paneldns.repo` now names `gpg-rsa.key`, and the RHEL-family install command
+  imports it instead of `gpg.key`; `packaging/install.sh` checks its fingerprint.
 
 ### Added
 
@@ -43,11 +54,17 @@ Support on more RHEL-family releases checked: Rocky Linux 8 and 9, AlmaLinux 8 a
   tarball install), and warns on a server with cgroup v1 only, the RHEL 8 default, where systemd
   skips `IPAddressDeny=` without saying so in the unit's status.
 
+### Upgrading
+
+- **RHEL-family servers that added the repository before this release** keep verifying the
+  repository metadata (it is still signed with the Ed25519 key as well), but dnf refuses the
+  RSA-signed package until the RSA key is imported. Run once:
+  `sudo rpm --import https://packages.paneldns.com/gpg-rsa.key`, and fetch the new
+  `paneldns.repo` (see `docs/INSTALL.md`). Older versions in the repository stay Ed25519-signed.
+
 ### Known issues
 
-- **EL8 can't install from the repository yet.** rpm 4.14 can't read Ed25519 keys or signatures, so
-  `dnf install` refuses the signed packages on RHEL, Rocky Linux and AlmaLinux 8. The package itself
-  works there (CI). On EL8 systemd 239 also ignores `ProtectHostname=`, `ProtectKernelLogs=`,
+- On EL8 systemd 239 ignores `ProtectHostname=`, `ProtectKernelLogs=`,
   `ProtectClock=`, `ProtectProc=` and `ProcSubset=`. See `docs/INSTALL.md`.
 
 ### CI
@@ -56,6 +73,12 @@ Support on more RHEL-family releases checked: Rocky Linux 8 and 9, AlmaLinux 8 a
   by digest), checks each package's declared dependencies, and proves the rpm refuses CentOS 7.
 - On AlmaLinux 8 and 9 and Rocky Linux 8 and 9 the services are started under systemd as PID 1, and
   a probe reports the sandbox each unit gets (`packaging/ci/test-service.sh`).
+- The release's signing steps are scripts (`packaging/repo/check-keys.sh`, `import-keys.sh`,
+  `sign-rpms.sh`, `yum-metadata.sh`), and a new CI job runs them and `publish.sh` (release and
+  resign mode) against throw-away keys, serves the result over HTTP and installs it with dnf on
+  AlmaLinux 8 and 9 and Rocky Linux 8 and 9 (`gpgcheck=1`, `repo_gpgcheck=1`), proving that a
+  tampered or wrongly signed `repomd.xml` or rpm is refused. The signing passphrases now go to
+  gpg-agent (`gpg-preset-passphrase`) instead of a file.
 
 ## [0.1.8] - 2026-11-28
 

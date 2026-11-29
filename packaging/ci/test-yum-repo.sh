@@ -141,7 +141,7 @@ fi
 say "evidence: a .repo from before D-40 (gpgkey= gpg.key only) against the dual-signed metadata"
 reset
 write_repo good "gpgkey=$base/good/gpg.key"
-dnf makecache --repo paneldns > /tmp/dnf.txt 2>&1 || { cat /tmp/dnf.txt; fail "repo_gpgcheck with only the Ed25519 key in librepo's keyring"; }
+dnf makecache -y --repo paneldns > /tmp/dnf.txt 2>&1 || { cat /tmp/dnf.txt; fail "repo_gpgcheck with only the Ed25519 key in librepo's keyring"; }
 echo "EL$el: repo_gpgcheck passes with only the Ed25519 key (its signature on repomd.xml)"
 refused "old .repo, RSA key not imported" "key"
 rpm --import "$base/good/gpg-rsa.key"

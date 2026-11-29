@@ -442,12 +442,13 @@ signing subkey each year. The job pins `github.com`'s published ed25519 host key
   reads secrets. It installs `gnupg`, `rpm`, `createrepo-c` and `apt-utils` from the runner's
   distribution before the key is imported, verifies the artefacts against `SHA256SUMS`, and refuses
   to run unless `packaging/gpg.key` is a real public key with fingerprint
-  `AAE3B3B1258CAAB0ED1AE1C3697D46A632CB9283`. It imports the subkeys into a throw-away keyring,
-  refusing if the primary secret key is present, since it must stay offline. It then signs the
-  `.rpm` files (checked with `rpmkeys --checksig`), rewrites and signs `SHA256SUMS`, rebuilds and
-  signs the APT metadata (`Valid-Until` 30 days) and the YUM metadata (`repomd.xml.asc`; clients
+  `AAE3B3B1258CAAB0ED1AE1C3697D46A632CB9283` and `packaging/gpg-rsa.key` one with
+  `727B68E4EF8626940BD8FEE1802A663003677AAB` (D-40). It imports both keys into a throw-away keyring,
+  refusing if the Ed25519 primary secret key is present, since it must stay offline. It then signs the
+  `.rpm` files with the RSA key (checked with `rpmkeys --checksig`), rewrites and signs `SHA256SUMS`, rebuilds and
+  signs the APT metadata (`Valid-Until` 30 days) and the YUM metadata (`repomd.xml.asc`, both keys; clients
   expire it after `metadata_expire=1d`), commits to `paneldns-packages`, creates the GitHub
-  release, and deletes the keyring, passphrase file and deploy key.
+  release, and deletes the keyring (stopping gpg-agent, which held the passphrases) and the deploy key.
 - `attest-signed` has no secrets and attests the signed `.rpm` files and the final `SHA256SUMS`,
   because signing changes the `.rpm` bytes.
 - The keyless cosign signature of spec 7.10 step 2 is not added. The GitHub attestations are
@@ -486,7 +487,9 @@ commit, so packages and tarballs are reproducible. The package maintainer field 
 `HostingSimple` until the owner names a contact address. `packaging/gpg.key` is the public half of
 the release signing key (ed25519, fingerprint `AAE3B3B1258CAAB0ED1AE1C3697D46A632CB9283`,
 "PanelDNS Packages"), the same file the repository serves at `https://packages.paneldns.com/gpg.key`;
-the private key is never in this repository (SECURITY.md, "Release signing").
+`packaging/gpg-rsa.key` is the RSA key that signs the `.rpm` files and the YUM metadata (D-40),
+served at `https://packages.paneldns.com/gpg-rsa.key`; the private keys are never in this
+repository (SECURITY.md, "Release signing").
 
 ## D-30 The root ACL watcher (7.9)
 
@@ -724,13 +727,12 @@ checked. **Decision:** the rpm requires `systemd >= 239`, so rpm and yum refuse 
 **EL8 works, with three gaps.** Install, upgrade, remove, both services and the path unit work on
 Rocky Linux 8.10 and AlmaLinux 8.10 (CI, with systemd 239 as PID 1). The gaps:
 
-1. **Signatures** (owner decision needed). rpm 4.14.3 can't read Ed25519 keys or EdDSA signatures:
+1. **Signatures** (owner decision 2026-11-29: D-40). rpm 4.14.3 can't read Ed25519 keys or EdDSA signatures:
    `rpm --import packaging/gpg.key` fails, and a package signed with an Ed25519 key reads "Header
    DSA signature: BAD (package tag 267: invalid OpenPGP signature)" while an RSA-signed copy
    verifies. So `dnf install` from the repository refuses the signed packages on EL8. (GnuPG 2.2.20
    does read the key, so `repo_gpgcheck` alone would pass.) Rocky and Alma 9 (rpm 4.16.1) verify
-   EdDSA. The fix is to sign the rpms with an RSA key as well, a change to the release signing
-   (spec 7.10) that is not made here.
+   EdDSA. **Resolved by D-40:** the rpms are signed with a separate RSA key.
 2. **`IPAddressDeny=` on cgroup v1**, RHEL 8's default. The deny list silently does nothing, and no
    unit setting replaces it on cgroup v1. `--check` now warns and names the fix
    (`systemd.unified_cgroup_hierarchy=1` on the kernel command line).
