@@ -21,6 +21,11 @@ Signed `.deb` and `.rpm` packages come from `https://packages.paneldns.com`; see
 [`docs/INSTALL.md`](docs/INSTALL.md). Signing key fingerprint:
 `AAE3 B3B1 258C AAB0 ED1A  E1C3 697D 46A6 32CB 9283`.
 
+On the RHEL family the agent needs systemd 239 or later: RHEL, Rocky Linux and AlmaLinux 9 install
+from the repository; on EL8 the package runs, but EL8's rpm can't check the repository's signatures
+yet and the network sandbox needs cgroup v2 (see [`docs/INSTALL.md`](docs/INSTALL.md)). EL7
+(CentOS 7) is not supported, and the rpm refuses to install there.
+
 ## How it works
 
 1. `paneldns-agent enrol --url https://app.paneldns.example --code - <<< '<one-time code>'` (as root)
@@ -37,8 +42,9 @@ Signed `.deb` and `.rpm` packages come from `https://packages.paneldns.com`; see
    inventory of names and content hashes.
 3. `paneldns-agent --check` is a read-only self-test: config and file modes, the zone source and
    view, the first five zones read and hashed, zones the agent can't read, the owner file,
-   PanelDNS reachability, certificate, key, IP allowlist, clock skew and version. It exits 1 on
-   any failure. `--check --zone example.com` prints one zone's canonical text and hash;
+   PanelDNS reachability, certificate, key, IP allowlist, clock skew, version, and whether this
+   server's systemd applies the unit's sandbox (systemd 239 or later; cgroup v2 for the address
+   deny list). It exits 1 on any failure. `--check --zone example.com` prints one zone's canonical text and hash;
    `--json` gives the report as JSON. Run as root, it re-runs itself as `paneldns-agent`, so it
    shows the service's own access. `--upload` also sends the report to PanelDNS (the server's
    page, **Self-check**), where **Request a self-check** asks the running service for one.
@@ -79,7 +85,9 @@ including the canonical zone text and content hash, in [`docs/PROTOCOL.md`](docs
   adds a drop-in with `IPAddressAllow=` for exactly the addresses in those ranges this server
   needs (the PowerDNS API, its resolvers, PanelDNS itself), and one with `ProtectHome=read-only`
   only where zone data lives under `/home` (HestiaCP); package upgrades rewrite both
-  (`paneldns-agent update-units`).
+  (`paneldns-agent update-units`). The sandbox needs systemd 239 or later, and the address deny
+  list needs cgroup v2, which RHEL 8 doesn't use by default; `--check` warns where it doesn't
+  apply ([`docs/DECISIONS.md`](docs/DECISIONS.md) D-38).
 - The agent itself never runs as root. The one root piece is the ACL watcher's oneshot
   `paneldns-agent-acl.service` (`fix-acls`): it only adds the agent's read entry and the read bit
   of the mask on the files and directories enrol planned, never on key files, never lowering a

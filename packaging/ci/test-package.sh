@@ -4,12 +4,26 @@
 # that a reinstall keeps an edited config, and removes it.
 #
 #   test-package.sh deb|rpm /dist
+#   test-package.sh rpm-refused /dist   # RHEL 7: the rpm must refuse to install (D-38)
 set -eu
 
 kind="$1"
 dist="$2"
 arch="$(uname -m)"
 fail() { echo "FAIL: $*" >&2; exit 1; }
+
+if [ "$kind" = rpm-refused ]; then
+	pkg="$(ls "$dist"/paneldns-agent-*."$arch".rpm | head -n 1)"
+	echo "== $(rpm -q systemd): the rpm refuses to install"
+	if rpm -i "$pkg" > /tmp/rpm.txt 2>&1; then fail "installed on $(rpm -q systemd)"; fi
+	cat /tmp/rpm.txt
+	grep -q 'systemd >= 239 is needed by paneldns-agent' /tmp/rpm.txt || fail "refused for another reason"
+	! rpm -q paneldns-agent >/dev/null 2>&1 || fail "paneldns-agent is registered as installed"
+	[ ! -e /usr/bin/paneldns-agent ] || fail "binary left behind"
+	! getent passwd paneldns-agent >/dev/null || fail "user created although the install was refused"
+	echo "OK: refused $pkg"
+	exit 0
+fi
 
 case "$kind" in
 	deb)
@@ -26,19 +40,37 @@ case "$kind" in
 		remove() { rpm -e paneldns-agent; }
 		contents() { rpm -qlp "$pkg"; }
 		;;
-	*) fail "kind must be deb or rpm" ;;
+	*) fail "kind must be deb, rpm or rpm-refused" ;;
 esac
 
-# D-32: acl is a dependency. The native tool refuses the package without it, which is the
-# point; first prove that, then install acl from the distribution as apt/dnf would.
+# D-32: acl is a dependency, and the rpm needs systemd 239 or later (D-38). Checked in the
+# package's metadata first, because most images already have setfacl (up to 0.1.8 the rpm
+# lacked acl and only an image without it would have shown that).
+echo "== declares its dependencies"
+case "$kind" in
+	deb)
+		deps="$(dpkg-deb -f "$pkg" Depends)"
+		echo "$deps" | tr ',' '\n' | sed 's/^ *//' | grep -qx acl || fail "deb Depends lacks acl: $deps"
+		;;
+	rpm)
+		deps="$(rpm -qpR "$pkg")"
+		for d in acl shadow-utils 'systemd >= 239'; do
+			echo "$deps" | grep -qx "$d" || { echo "$deps"; fail "rpm Requires lacks $d"; }
+		done
+		;;
+esac
+# The native tool refuses the package without acl, which is the point; where the image
+# lacks it, prove that, then install acl from the distribution as apt/dnf would.
 echo "== refused without acl"
 if ! command -v setfacl >/dev/null 2>&1; then
-	if install >/dev/null 2>&1; then fail "installed without its acl dependency"; fi
+	if install > /tmp/install.txt 2>&1; then fail "installed without its acl dependency"; fi
+	grep -q acl /tmp/install.txt || { cat /tmp/install.txt; fail "refused, but not for acl"; }
 	[ "$kind" = deb ] && dpkg -r paneldns-agent >/dev/null 2>&1 || true
 fi
 case "$kind" in
 	deb) apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends acl >/dev/null ;;
-	rpm) command -v setfacl >/dev/null 2>&1 || dnf install -y -q acl >/dev/null ;;
+	# systemd: the rpm requires it, and the minimal images may not have it.
+	rpm) dnf install -y -q acl systemd >/dev/null ;;
 esac
 echo "== installing $pkg"
 install

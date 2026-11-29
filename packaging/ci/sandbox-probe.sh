@@ -1,0 +1,30 @@
+#!/bin/bash
+# The ExecStart test-service.sh gives a unit: prints, one fact per line, the
+# sandbox systemd set up for it. Lines are matched exactly by test-service.sh.
+echo probe-begin
+echo "user $(id -un)"
+grep -E '^(NoNewPrivs|Seccomp|CapBnd):' /proc/self/status | tr -d '\t' | sed 's/:/ /'
+for d in /etc /usr; do
+	if touch "$d/.ci-probe" 2>/dev/null; then echo "write $d ok"; rm -f "$d/.ci-probe"; else echo "write $d denied"; fi
+done
+if touch /var/lib/paneldns-agent/.ci-probe 2>/dev/null; then echo "write state ok"; rm -f /var/lib/paneldns-agent/.ci-probe; else echo "write state denied"; fi
+if ls /home >/dev/null 2>&1; then echo "list /home ok"; else echo "list /home denied"; fi
+if [ -e /etc/rndc.key ]; then
+	if cat /etc/rndc.key >/dev/null 2>&1 && [ -s /etc/rndc.key ]; then echo "read rndc.key ok"; else echo "read rndc.key denied"; fi
+fi
+# A filtered connect is dropped (times out) or refused with EPERM; an unfiltered
+# one to a closed loopback port is refused at once.
+for t in 127.0.0.1:9 169.254.169.254:80; do
+	out="$(timeout 3 bash -c "exec 3<>/dev/tcp/${t%:*}/${t#*:}" 2>&1)"; rc=$?
+	case "$rc:$out" in
+		0:*) echo "tcp $t connected" ;;
+		*"Connection refused"*) echo "tcp $t refused" ;;
+		*) echo "tcp $t blocked" ;;
+	esac
+done
+out="$(systemctl is-system-running 2>&1)"
+case "$out" in
+	*"Address family not supported"*) echo "unix socket denied" ;;
+	*) echo "unix socket allowed ($out)" ;;
+esac
+echo probe-end

@@ -474,7 +474,8 @@ signing subkey each year. The job pins `github.com`'s published ed25519 host key
 GoReleaser (nfpm) builds `.deb` and `.rpm` for amd64 and arm64. Each installs `/usr/bin/paneldns-agent`,
 `/usr/lib/systemd/system/paneldns-agent.service`, `/etc/paneldns-agent.conf` (a config file, mode
 0640 `root:paneldns-agent`, kept on upgrade), `/var/lib/paneldns-agent` (0700) and the licence
-files. The packages recommend `acl` (for `setfacl`), and the `.rpm` depends on `shadow-utils`.
+files. The packages depend on `acl` (for `setfacl`, D-32); the `.rpm` also on `shadow-utils` and
+`systemd >= 239` (D-38).
 The maintainer scripts only create the system user and group, fix the two modes, run
 `paneldns-agent update-units` on an enrolled server (D-21) and `systemctl daemon-reload`, restart
 the unit on upgrade if it is enabled, and stop and disable it, and delete the drop-ins enrol
@@ -586,6 +587,12 @@ files `0644`.
 **Decision.** `acl` is a dependency of both packages (`dependencies` in the GoReleaser nfpm config: deb `Depends`, rpm
 `Requires`). It is a small base-system package on every supported distribution.
 
+**Correction** (2026-11-29, D-38). Up to 0.1.8 the rpm did not require `acl`. Its `overrides`
+entry, which named `shadow-utils`, replaces the top-level `dependencies` list rather than adding to
+it, and the CI test proved the refusal only where the image lacked `setfacl` (none of its EL images
+did). The override now names `acl` again, and the package test checks each package's declared
+dependencies before installing it.
+
 ## D-33 PowerDNS zones by AXFR when the API refuses them (7.3)
 
 **Finding** (lab check 2026-11-28, CyberPanel 3.0 build 10 with PowerDNS 5.0.7 and the gmysql
@@ -644,3 +651,119 @@ clears the request when a report arrives, or after an hour.
 zones, the hostname, addresses and error messages. It goes only to the PanelDNS the server is
 enrolled with, which already receives every zone; PanelDNS keeps the checks only.
 
+## D-38 Supported RHEL-family releases: EL8 and later; EL7 refused (7.1, 7.9)
+
+**Question** (owner, 2026-11-29). Does the rpm install and run on Rocky Linux 8 and 9, AlmaLinux 8
+and CentOS 7 (EL7, end of life 2024-06-30), and does the units' hardening apply there?
+
+**The binary** is built with `CGO_ENABLED=0` (`.goreleaser.yaml`, the release and CI builds): a
+static ELF with no `PT_INTERP` and no `DT_NEEDED` entries, so the glibc version doesn't matter (EL7
+has 2.17). Go 1.24 and later need Linux 3.2 or later (go.dev/wiki/MinimumRequirements); EL7's 3.10
+qualifies. The binary is not what limits EL7.
+
+**rpm.** nfpm writes a gzip payload with SHA-256 file digests and no rich dependencies; rpm 4.11.3
+(EL7), 4.14.3 (EL8) and 4.16.1 (EL9) all install it, and the scriptlets are POSIX `sh` (tested on
+each). `systemctl enable --now` and `disable --now` exist on all three (RHEL 7's systemd 219 has
+`--now` backported). `setfacl -m` and `setfacl -n -x` behave the same with acl 2.2.51 (EL7) and
+2.4.0 (EL8, EL9).
+
+**systemd.** Versions come from systemd's own documentation (each directive's "Added in version" in
+`systemd.exec(5)`, `systemd.resource-control(5)`, `systemd.unit(5)` and `systemd.path(5)`, and
+NEWS). What EL8 does with each comes from `systemd-analyze verify` and a started unit (systemd
+239-82.el8); what EL7 does, from the systemd 219-78.el7 binary's directive table and upstream
+v219's parser (`src/core/load-fragment.c`, `src/shared/conf-parser.c`). An unknown directive is
+skipped with "Unknown lvalue" at warning level, an unparsable value with an error, and the unit
+still starts.
+
+| Directive (unit) | Since | systemd 219 (EL7) | systemd 239 (EL8) |
+|---|---|---|---|
+| `ProtectSystem=strict` (both) | 214, `strict` 232 | upstream 219 takes only `yes`/`full`, so the setting is dropped and nothing is read-only | applied |
+| `ProtectHome=yes` (both) | 214 | applied | applied |
+| `ReadWritePaths=` (agent; ACL drop-in) | 231 | unknown (219 has `ReadWriteDirectories=`) | applied |
+| `InaccessiblePaths=` (agent: rndc key, pdns.conf) | 231 | unknown (`InaccessibleDirectories=` takes directories only) | applied |
+| `StateDirectory=`, `StateDirectoryMode=` (agent) | 235 | unknown (the package creates the directory anyway) | applied |
+| `PrivateTmp=`, `PrivateDevices=`, `PrivateNetwork=` | 209 or earlier | applied | applied |
+| `NoNewPrivileges=` | 187 | applied | applied |
+| `CapabilityBoundingSet=` (empty, or three capabilities) | early | applied | applied |
+| `AmbientCapabilities=` | 229 | applied (backported by RHEL 7) | applied |
+| `SystemCallFilter=@system-service` (both) | 187; groups 231; `@system-service` 239 | group unknown ("Failed to parse system call, ignoring"); the allow-list keeps only `execve`, `exit`, `exit_group`, `rt_sigreturn` and `sigreturn`, and with `SystemCallErrorNumber=EPERM` every other call fails, so the agent can't run at all | applied |
+| `SystemCallFilter=~@chown @setuid` (ACL) | groups 231 | unknown names, no effect | applied |
+| `SystemCallArchitectures=`, `SystemCallErrorNumber=` | 209 | applied | applied |
+| `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX` (agent) | 211 | applied | applied |
+| `RestrictAddressFamilies=none` (ACL) | `none` 249 | ignored | ignored ("Failed to parse address family"), so AF_UNIX stayed open; **fixed**, below |
+| `IPAddressDeny=`, `IPAddressAllow=` (both; agent drop-in) | 235 | unknown | applied only with the unified (v2) cgroup hierarchy. RHEL 8 boots cgroup v1 by default; systemd then logs "Proceeding WITHOUT firewalling in effect!" once and carries on (v239 `src/core/bpf-firewall.c`: "Not running with unified cgroups, BPF firewalling is not supported") |
+| `LockPersonality=` | 235 | unknown | applied |
+| `MemoryDenyWriteExecute=`, `RestrictRealtime=` | 231 | unknown | applied |
+| `RestrictNamespaces=` | 233 | unknown | applied |
+| `RemoveIPC=`, `ProtectKernelTunables=`, `ProtectKernelModules=`, `ProtectControlGroups=` | 232 | unknown | applied |
+| `RestrictSUIDSGID=` | 242 | unknown | applied (backported by RHEL 8) |
+| `ProtectHostname=` | 242 | unknown | unknown |
+| `ProtectKernelLogs=` | 244 | unknown | unknown |
+| `ProtectClock=` | 245 | unknown | unknown |
+| `ProtectProc=invisible`, `ProcSubset=pid` (ACL) | 247 (kernel 5.8) | unknown | unknown |
+| `MemoryMax=` | 231 | unknown (219 has `MemoryLimit=`) | applied |
+| `TasksMax=` | 227 | applied (backported by RHEL 7) | applied |
+| `StartLimitIntervalSec=0` (ACL, `[Unit]`) | 229 | unknown: the default start limit (5 in 10 s) applies and drops watcher runs | applied |
+| `TriggerLimitIntervalSec=`, `TriggerLimitBurst=` (path) | 250 for path units | unknown | unknown: no trigger limit, so nothing stops a runaway loop; no sandbox is lost |
+| `User=`, `Group=`, `UMask=`, `Nice=`, `IOSchedulingClass=`, `Restart=`, `PathChanged=` | early | applied | applied |
+
+**EL7: refused.** On systemd 219 the agent's unit has no system call group it knows, so the service
+can't start. Even without the filter there would be no `ProtectSystem=strict`, no `IPAddressDeny=`,
+no `InaccessiblePaths=` and none of the kernel and namespace protections. Some have equivalents
+(`ProtectSystem=full` with `ReadOnlyDirectories=/` and `ReadWriteDirectories=`, `MemoryLimit=`,
+`StartLimitInterval=`, an explicit system call list). The network deny list has none: systemd's IP
+firewall needs systemd 235 and cgroup BPF, which EL7's 3.10 kernel doesn't have, and it is what
+keeps the agent away from rndc on loopback, cloud metadata on link-local and the LAN (D-21).
+Replacing it would mean the package managing firewall rules. EL7 can't install the packages from the
+repository either: rpm 4.11 can't import the Ed25519 signing key ("key 1 import failed"), and GnuPG
+2.0.22 finds no valid user ID on it, so neither the package signatures nor `repo_gpgcheck` can be
+checked. **Decision:** the rpm requires `systemd >= 239`, so rpm and yum refuse it on EL7 with
+"systemd >= 239 is needed by paneldns-agent" before anything is written; CI proves that on
+`centos:7`. `--check` fails on a systemd older than 239 (a tarball install).
+
+**EL8 works, with three gaps.** Install, upgrade, remove, both services and the path unit work on
+Rocky Linux 8.10 and AlmaLinux 8.10 (CI, with systemd 239 as PID 1). The gaps:
+
+1. **Signatures** (owner decision needed). rpm 4.14.3 can't read Ed25519 keys or EdDSA signatures:
+   `rpm --import packaging/gpg.key` fails, and a package signed with an Ed25519 key reads "Header
+   DSA signature: BAD (package tag 267: invalid OpenPGP signature)" while an RSA-signed copy
+   verifies. So `dnf install` from the repository refuses the signed packages on EL8. (GnuPG 2.2.20
+   does read the key, so `repo_gpgcheck` alone would pass.) Rocky and Alma 9 (rpm 4.16.1) verify
+   EdDSA. The fix is to sign the rpms with an RSA key as well, a change to the release signing
+   (spec 7.10) that is not made here.
+2. **`IPAddressDeny=` on cgroup v1**, RHEL 8's default. The deny list silently does nothing, and no
+   unit setting replaces it on cgroup v1. `--check` now warns and names the fix
+   (`systemd.unified_cgroup_hierarchy=1` on the kernel command line).
+3. **Ignored defence in depth**: `ProtectHostname=`, `ProtectKernelLogs=`, `ProtectClock=`,
+   `ProtectProc=` and `ProcSubset=` have no 239 equivalent (the empty capability set and the
+   `@system-service` filter, which leaves out `@clock`, still stop the clock and the hostname being
+   changed), and the path unit has no trigger limit.
+
+**Fixed for EL8.** The ACL watcher's root service had `RestrictAddressFamilies=none`, which 239 drops,
+so on EL8 it could open AF_UNIX sockets and reach systemd's private socket as root, contrary to
+D-30. It now has `RestrictAddressFamilies=AF_INET` followed by `RestrictAddressFamilies=none`: 239
+keeps the one-family allow-list (AF_INET inside `PrivateNetwork=`, so loopback only), and 249 and
+later empty it again with "none". CI checks on EL8 and EL9 that the service can't open an AF_UNIX
+socket.
+
+**EL9** (Rocky Linux 9.9, AlmaLinux 9.9, systemd 252, cgroup v2 by default): every directive
+applies, and `systemd-analyze verify` prints nothing.
+
+**What CI exercises.** The `packages` job builds the snapshot packages and, in containers pinned by
+digest, installs, reinstalls (the upgrade path; the edited config is kept) and removes them on
+Debian 13, Ubuntu 24.04, AlmaLinux 8 and 9 and Rocky Linux 8 and 9 (`test-package.sh`). It checks the
+declared dependencies and proves the rpm refuses CentOS 7. On the four EL images it then boots
+systemd as PID 1 in a privileged container and runs `test-service.sh`: both services start and stop
+with the agent's own error (not enrolled), not a sandbox set-up failure. A probe swapped in for each
+`ExecStart` then reports the sandbox: the user, no new privileges, seccomp, the capability set,
+`/etc` and `/usr` read-only, the state directory writable, `/home` hidden, the rndc key
+inaccessible, loopback blocked, and no AF_UNIX for the ACL service. **Not exercised:** the
+containers run on the runner's kernel with cgroup v2, so neither EL8's cgroup v1 default nor the EL
+kernels themselves (3.10, 4.18, 5.14: ACLs, xattrs, `O_PATH`) are tested. CentOS 7's systemd 219
+can't run as PID 1 on that kernel, so its column above comes from its binary and upstream source,
+not from a started unit. The Rocky Linux images are the Docker Official Images (`rockylinux:8`,
+`rockylinux:9`, rebuilt 2026-11-17), not `rockylinux/rockylinux`, whose `8` tag was last rebuilt in
+June 2024.
+
+**Residual risk.** On EL8 with cgroup v1 the agent can reach loopback, link-local and private
+addresses until the host moves to cgroup v2. `--check` says so on every run, but nothing enforces it.

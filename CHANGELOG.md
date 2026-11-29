@@ -6,6 +6,43 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+Support on more RHEL-family releases checked: Rocky Linux 8 and 9, AlmaLinux 8 and 9, CentOS 7
+(D-38).
+
+### Fixed
+
+- **The rpm requires `acl`.** 0.1.6 made `acl` a dependency (D-32), but only the `.deb` got it: the
+  rpm's own dependency list replaced the shared one, so an EL server without `setfacl` could
+  install the agent and then not read zone files a panel writes without world read.
+- **The ACL watcher's root service has no AF_UNIX on RHEL 8.** systemd 239 ignores
+  `RestrictAddressFamilies=none` (it needs 249), so on EL8 `fix-acls` could have reached systemd's
+  private socket as root. The unit now sets an AF_INET-only allow-list first, which 239 applies
+  and newer systemd replaces with `none`.
+
+### Changed
+
+- **The rpm requires systemd 239 or later, so it refuses RHEL and CentOS 7.** systemd 219 ignores
+  most of the units' sandbox, including `ProtectSystem=strict` and `IPAddressDeny=` (no EL7
+  equivalent), and its unknown system call group leaves the agent unable to start. EL7's rpm and
+  GnuPG can't read the Ed25519 signing key either.
+- **`--check` reports whether the sandbox applies:** it fails on a systemd older than 239 (a
+  tarball install), and warns on a server with cgroup v1 only, the RHEL 8 default, where systemd
+  skips `IPAddressDeny=` without saying so in the unit's status.
+
+### Known issues
+
+- **EL8 can't install from the repository yet.** rpm 4.14 can't read Ed25519 keys or signatures, so
+  `dnf install` refuses the signed packages on RHEL, Rocky Linux and AlmaLinux 8. The package itself
+  works there (CI). On EL8 systemd 239 also ignores `ProtectHostname=`, `ProtectKernelLogs=`,
+  `ProtectClock=`, `ProtectProc=` and `ProcSubset=`. See `docs/INSTALL.md`.
+
+### CI
+
+- The package test also runs on AlmaLinux 8 and Rocky Linux 8 and 9 (Docker Official Images, pinned
+  by digest), checks each package's declared dependencies, and proves the rpm refuses CentOS 7.
+- On AlmaLinux 8 and 9 and Rocky Linux 8 and 9 the services are started under systemd as PID 1, and
+  a probe reports the sandbox each unit gets (`packaging/ci/test-service.sh`).
+
 ## [0.1.8] - 2026-11-28
 
 ### Added
