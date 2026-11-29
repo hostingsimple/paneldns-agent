@@ -111,7 +111,7 @@ docker run --rm --network host -v "$work:/w:ro" "$ALMA_IMAGE" sh -eu -c '
 	install -m 0644 /w/packages/gpg-rsa.key /etc/pki/rpm-gpg/RPM-GPG-KEY-paneldns
 	rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-paneldns
 	sed "s|https://packages.paneldns.com|http://127.0.0.1:8081|g" /w/packages/rpm/paneldns.repo > /etc/yum.repos.d/paneldns.repo
-	dnf list -q --showduplicates paneldns-agent | tee /tmp/list.txt
+	dnf -y -q list --showduplicates paneldns-agent | tee /tmp/list.txt
 	! grep -E "0\.1\.(9|10)-" /tmp/list.txt || { echo "FAIL: dnf lists a withdrawn version"; exit 1; }
 	grep -q "0\.1\.8-" /tmp/list.txt && grep -q "0\.1\.11-" /tmp/list.txt || { echo "FAIL: dnf lacks 0.1.8 or 0.1.11"; exit 1; }
 	dnf install -y -q paneldns-agent >/dev/null

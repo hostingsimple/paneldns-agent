@@ -110,7 +110,7 @@ func TestAccountsDirAgrees(t *testing.T) {
 	acc := unitSettings(t, "paneldns-agent-accounts.service")
 	for k, v := range map[string]string{
 		"ReadWritePaths": "-" + dir,
-		"User": "root", "Group": "paneldns-agent", "UMask": "0077",
+		"User":           "root", "Group": "paneldns-agent", "UMask": "0077",
 	} {
 		if len(acc[k]) != 1 || acc[k][0] != v {
 			t.Errorf("accounts unit: %s=%q, want %q", k, acc[k], v)
