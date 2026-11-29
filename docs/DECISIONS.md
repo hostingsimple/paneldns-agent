@@ -474,10 +474,11 @@ signing subkey each year. The job pins `github.com`'s published ed25519 host key
 
 GoReleaser (nfpm) builds `.deb` and `.rpm` for amd64 and arm64. Each installs `/usr/bin/paneldns-agent`,
 `/usr/lib/systemd/system/paneldns-agent.service`, `/etc/paneldns-agent.conf` (a config file, mode
-0640 `root:paneldns-agent`, kept on upgrade), `/var/lib/paneldns-agent` (0700) and the licence
-files. The packages depend on `acl` (for `setfacl`, D-32); the `.rpm` also on `shadow-utils` and
-`systemd >= 239` (D-38).
-The maintainer scripts only create the system user and group, fix the two modes, run
+0640 `root:paneldns-agent`, kept on upgrade), `/var/lib/paneldns-agent` (0700), its `accounts/`
+directory (0750 `root:paneldns-agent`, D-41) and the licence files. The packages depend on `acl`
+(for `setfacl`, D-32); the `.rpm` also on `shadow-utils` and `systemd >= 239` (D-38).
+The maintainer scripts only create the system user and group, fix the three modes (and remove a
+0.1.9 account export, D-41), run
 `paneldns-agent update-units` on an enrolled server (D-21) and `systemctl daemon-reload`, restart
 the unit on upgrade if it is enabled, and stop and disable it, and delete the drop-ins enrol
 wrote, on removal. They never enable it on a first install (enrol does that) and download
@@ -713,9 +714,10 @@ invite; the panel has it.
 The root oneshot `paneldns-agent export-accounts`, started hourly by
 `paneldns-agent-accounts.timer`, reads only cPanel's `CONTACTEMAIL` (`/var/cpanel/users/<user>`)
 or DirectAdmin's `email` (`/usr/local/directadmin/data/users/<user>/user.conf`), takes the first
-plain address, and writes username to email to `account-emails.json` (0640, the agent user's).
-Symbolic links are never followed. Its sandbox: `CAP_DAC_READ_SEARCH` and `CAP_CHOWN` only, a
-read-only filesystem but the state directory, no network (`PrivateNetwork=yes`, and
+plain address, and writes username to email to `accounts/account-emails.json` in the state
+directory (0640 `root:paneldns-agent`; D-41 replaced the 0.1.9 location, which the helper could
+not write). Symbolic links are never followed. Its sandbox (as amended by D-41):
+`CAP_DAC_READ_SEARCH` only, a read-only filesystem but `accounts/`, no network (`PrivateNetwork=yes`, and
 `RestrictAddressFamilies=AF_INET` then `none`, as for the ACL watcher, so systemd 239 leaves it no
 AF_UNIX either; D-38). The service sends the list when
 PanelDNS collects them (`collect_account_emails`) and its hash differs from what PanelDNS stored.
@@ -1108,3 +1110,69 @@ carry an `RSA/SHA512` header signature.
 
 **Not exercised:** the real keys (only the protected job can use them), aarch64 clients, and RHEL
 itself (Rocky Linux and AlmaLinux stand in, with the same rpm, dnf, librepo and GnuPG builds).
+
+## D-41 The account email export gets a directory of its own (D-37, 7.9)
+
+**Question** (found while merging PR #18, 2026-11-29). With `ACCOUNT_EMAILS=yes`,
+`paneldns-agent-accounts.service` failed: `export-accounts` runs as root with only
+`CAP_DAC_READ_SEARCH` and `CAP_CHOWN`, and D-37 had it write `account-emails.json` in
+`/var/lib/paneldns-agent`, which is the agent user's, mode 0700. Without `CAP_DAC_OVERRIDE` root
+can search that directory but not create a file in it ("permission denied"). CI's sandbox probe
+showed `write state denied` for the unit on EL8 and EL9; nothing exercised the write itself, so
+0.1.9 shipped with the feature unable to work. It is off by default.
+
+**Decision** (owner: least privilege; no `CAP_DAC_OVERRIDE`). The export moves to
+`/var/lib/paneldns-agent/accounts/account-emails.json`:
+
+| Path | Owner | Mode | Who writes, who reads |
+|---|---|---|---|
+| `/var/lib/paneldns-agent` | `paneldns-agent:paneldns-agent` | 0700 | the agent; the helper only searches it (`CAP_DAC_READ_SEARCH`) |
+| `/var/lib/paneldns-agent/accounts/` | `root:paneldns-agent` | 0750 | the helper writes; the agent user lists it |
+| `/var/lib/paneldns-agent/accounts/account-emails.json` | `root:paneldns-agent` | 0640 | the helper writes (temporary file and rename); the agent user reads |
+
+- **Who makes the directory.** The package (an nfpm directory entry, and `install -d` in
+  postinstall, which also puts a changed owner or mode right on every upgrade), and the helper's
+  unit, `StateDirectory=paneldns-agent/accounts` with `StateDirectoryMode=0750` (systemd 235;
+  RHEL 8 has 239), so systemd makes it or puts it right before each run. `StateDirectory=` only
+  manages the leaf; the agent's own `StateDirectory=paneldns-agent` doesn't descend into a tree
+  whose top it already owns.
+- **The helper's unit.** `Group=paneldns-agent`: what the helper creates gets the agent's group
+  from its own gid, so it needs no `CAP_CHOWN` (an owner may give its file to a group it is in;
+  run by hand as root, `export-accounts` sets the group the same way). `CapabilityBoundingSet=`
+  is now `CAP_DAC_READ_SEARCH` alone (CI: `CapBnd 0000000000000004`), and `ReadWritePaths=` is
+  `/var/lib/paneldns-agent/accounts` only: the rest of the agent's state directory is read-only
+  to it (CI: `write state denied`, `write accounts ok`). The rest of the D-37 sandbox is unchanged,
+  including `PrivateNetwork=yes` and `RestrictAddressFamilies=AF_INET` then `none` (D-38).
+- **The helper refuses a directory that isn't the package's.** The agent user owns the state
+  directory around `accounts/`, so it could put something else at that name. Before writing,
+  `export-accounts` checks with `lstat` that `accounts/` is a directory, not a link, owned by root,
+  and not writable by its group or others, and writes the export through a new temporary file
+  (`O_EXCL`, never through a link) then a rename. The file's mode is set explicitly, because the
+  unit's `UMask=0077` would leave 0600 and the agent reads through its group.
+- **The agent's unit** has `ReadOnlyPaths=-/var/lib/paneldns-agent/accounts`: it can't write
+  there anyway (root's 0750), and as a mount point the directory can't be renamed away from
+  inside the agent's sandbox either (CI: `write accounts denied`, `read accounts ok`). The leading
+  `-` covers a tarball install where the directory doesn't exist yet.
+- **Upgrade from 0.1.9.** The agent reads only the new path. The postinstall script removes
+  `/var/lib/paneldns-agent/account-emails.json` (and its `.tmp`): the helper never wrote it there,
+  but `export-accounts` run by hand as root (with all capabilities) could have. It is derived data,
+  so it is removed rather than moved; the timer writes the new export within the hour.
+
+**The write-back helper (D-36) checked for the same problem: it doesn't have it.**
+`paneldns-agent-writeback.service` runs `apply-writebacks` as root with the full capability set
+(whmapi1 rewrites cPanel's files and needs root, so its unit limits what it runs, not its
+capabilities) and no `ProtectSystem=`, so it can read `writeback/inbox/` (the agent's, 0700) and
+write `writeback/outbox/`, whose directory and result files it gives to the agent user. CI now
+proves it on EL8 and EL9: an edit spooled by the agent user is taken from the inbox, and its
+result in the outbox is the agent user's and can be read and removed by it. Moving the spool into
+root-owned directories would gain nothing while the helper keeps `CAP_DAC_OVERRIDE`.
+
+**Tests.** `packaging/ci/test-service.sh` (EL8 and EL9 under systemd) turns `ACCOUNT_EMAILS` on
+with a fake cPanel account (`/usr/local/cpanel`, `/var/cpanel/users/alice`, root 0600), starts the
+helper, and checks the directory and file owners and modes, that the agent user reads the export
+and can't write it or create files beside it, and that nothing is written at the 0.1.9 path. On
+main (0.1.9's units) that test fails on all four images (PR #23's first CI run). Unit tests pin
+the paths, the modes under `UMask=0077`, the refusals (a directory the agent user owns, a file, a
+link, a directory writable by others), that a link at the temporary name is replaced and never
+written through, and that the units,
+`.goreleaser.yaml` and postinstall name the same directory.

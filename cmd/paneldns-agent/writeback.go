@@ -129,12 +129,13 @@ func dirHasFiles(dir string) bool {
 }
 
 // accountsHook is the engine's Accounts callback (D-37): send the export
-// the root helper wrote when it differs from what PanelDNS stored, at most
-// once an hour for the same list.
+// the root helper wrote (in accounts/, D-41) when it differs from what
+// PanelDNS stored, at most once an hour for the same list. A file 0.1.9
+// left in the state directory itself is not read.
 func (a *agent) accountsHook() func(ctx context.Context, stored string) {
 	var lastHash string
 	var lastSent time.Time
-	path := filepath.Join(a.stateDir, accounts.File)
+	path := accounts.Path(a.stateDir)
 	return func(ctx context.Context, stored string) {
 		m, err := accounts.Load(path)
 		if err != nil {
@@ -183,8 +184,9 @@ var lookupAgentIDs = func() (int, int, error) {
 }
 
 // cmdExportAccounts is `paneldns-agent export-accounts` (root, the
-// accounts timer; D-37): username -> contact email, nothing else, to the
-// state directory, owned by the agent user. Off: the export is removed.
+// accounts timer; D-37): username -> contact email, nothing else, to
+// accounts/account-emails.json in the state directory, root's and readable
+// by the agent's group (D-41). Off: the export is removed.
 func cmdExportAccounts(args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("export-accounts", stderr)
 	configPath := fs.String("config", config.DefaultPath, "config file")
@@ -201,7 +203,7 @@ func cmdExportAccounts(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "paneldns-agent export-accounts:", err)
 		return 1
 	}
-	out := filepath.Join(*stateDir, accounts.File)
+	dir, out := accounts.DirPath(*stateDir), accounts.Path(*stateDir)
 	if !cfg.AccountEmails {
 		if err := os.Remove(out); err != nil && !errors.Is(err, os.ErrNotExist) {
 			fmt.Fprintln(stderr, "paneldns-agent export-accounts:", err)
@@ -224,12 +226,16 @@ func cmdExportAccounts(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "paneldns-agent export-accounts:", err)
 		return 1
 	}
-	uid, gid, err := lookupAgentIDs()
+	_, gid, err := lookupAgentIDs()
 	if err != nil {
 		fmt.Fprintln(stderr, "paneldns-agent export-accounts:", err)
 		return 1
 	}
-	if err := accounts.Write(out, m, uid, gid); err != nil {
+	if err := accounts.PrepareDir(dir, gid, fileUIDFunc); err != nil {
+		fmt.Fprintln(stderr, "paneldns-agent export-accounts:", err)
+		return 1
+	}
+	if err := accounts.Write(out, m, gid); err != nil {
 		fmt.Fprintln(stderr, "paneldns-agent export-accounts:", err)
 		return 1
 	}

@@ -480,7 +480,8 @@ problem), `unauthorized` (401), `upgrade_required` (426). Any other code is logg
 | `pdns-api-key` | 0600 | PowerDNS sources only |
 | `writeback-applied.json` | 0600 | D-36: edit ids handled (last 5,000), results not yet acknowledged, edits with the root helper, today's counts |
 | `writeback/inbox/`, `writeback/outbox/` | 0700 / 0750 | D-36, cPanel: edits for the root helper, and its results |
-| `account-emails.json` | 0640 | D-37: username → email, written by the root helper `export-accounts` |
+| `accounts/` | 0750 `root:paneldns-agent` | D-41: the root helper `export-accounts`'s directory; the agent only reads it |
+| `accounts/account-emails.json` | 0640 `root:paneldns-agent` | D-37: username → email, written by `export-accounts` (0.1.9 named `account-emails.json` here, which the helper could not write; ignored and removed by the 0.1.10 package) |
 
 ## 9. Choices made where spec section 8 is ambiguous
 

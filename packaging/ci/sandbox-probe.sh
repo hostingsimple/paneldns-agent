@@ -8,6 +8,14 @@ for d in /etc /usr; do
 	if touch "$d/.ci-probe" 2>/dev/null; then echo "write $d ok"; rm -f "$d/.ci-probe"; else echo "write $d denied"; fi
 done
 if touch /var/lib/paneldns-agent/.ci-probe 2>/dev/null; then echo "write state ok"; rm -f /var/lib/paneldns-agent/.ci-probe; else echo "write state denied"; fi
+# The accounts helper's directory (D-41), when the test has made the export.
+acc=/var/lib/paneldns-agent/accounts
+if [ -d "$acc" ]; then
+	if touch "$acc/.ci-probe" 2>/dev/null; then echo "write accounts ok"; rm -f "$acc/.ci-probe"; else echo "write accounts denied"; fi
+	if [ -f "$acc/account-emails.json" ]; then
+		if cat "$acc/account-emails.json" >/dev/null 2>&1; then echo "read accounts ok"; else echo "read accounts denied"; fi
+	fi
+fi
 if ls /home >/dev/null 2>&1; then echo "list /home ok"; else echo "list /home denied"; fi
 if [ -e /etc/rndc.key ]; then
 	if cat /etc/rndc.key >/dev/null 2>&1 && [ -s /etc/rndc.key ]; then echo "read rndc.key ok"; else echo "read rndc.key denied"; fi

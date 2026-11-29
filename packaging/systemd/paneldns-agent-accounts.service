@@ -6,8 +6,14 @@
 # when it is off). It reads only the contact address from each account's
 # file (cPanel /var/cpanel/users/<user> CONTACTEMAIL, DirectAdmin
 # /usr/local/directadmin/data/users/<user>/user.conf email) and writes
-# username -> email to /var/lib/paneldns-agent/account-emails.json (0640,
-# owned by the agent user). The agent user never reads the panel's files.
+# username -> email to /var/lib/paneldns-agent/accounts/account-emails.json.
+# The agent user never reads the panel's files.
+#
+# The export has a directory of its own (D-41), root:paneldns-agent 0750, the
+# file root:paneldns-agent 0640: this helper writes it, the agent user reads it
+# and can't change it. The rest of the state directory is the agent's, 0700,
+# and stays read-only here; without CAP_DAC_OVERRIDE the helper can only
+# search it.
 
 [Unit]
 Description=PanelDNS agent: read panel accounts' contact emails
@@ -18,14 +24,21 @@ Type=oneshot
 ExecStart=/usr/bin/paneldns-agent export-accounts
 TimeoutStartSec=5min
 User=root
-# CAP_DAC_READ_SEARCH reads the account files; CAP_CHOWN hands the export
-# to the agent user.
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_CHOWN
+# The agent's group: what the helper creates gets it, so the agent user can
+# read the export with no CAP_CHOWN here.
+Group=paneldns-agent
+# CAP_DAC_READ_SEARCH reads the account files and searches the agent's 0700
+# state directory to reach accounts/. Nothing else.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
 AmbientCapabilities=
 NoNewPrivileges=yes
 UMask=0077
+# Made (or put right) by systemd before each start: root:paneldns-agent 0750.
+# The package makes it too, so the agent can read an export from the start.
+StateDirectory=paneldns-agent/accounts
+StateDirectoryMode=0750
 ProtectSystem=strict
-ReadWritePaths=/var/lib/paneldns-agent
+ReadWritePaths=/var/lib/paneldns-agent/accounts
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

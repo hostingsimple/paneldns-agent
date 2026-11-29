@@ -2,8 +2,9 @@
 #
 # The agent reads zone data and the panel's owner file (through POSIX ACL
 # read entries granted by `paneldns-agent enrol`) and connects out to
-# PanelDNS over HTTPS. It writes only to /var/lib/paneldns-agent, opens no
-# listening socket, and runs with no capabilities.
+# PanelDNS over HTTPS. It writes only to /var/lib/paneldns-agent (but not
+# its accounts/ directory, the accounts helper's), opens no listening
+# socket, and runs with no capabilities.
 #
 # Local additions (written by enrol, `paneldns-agent update-units` and
 # `fix-acls` run by hand, when needed) go in
@@ -40,6 +41,11 @@ PrivateDevices=yes
 ReadWritePaths=/var/lib/paneldns-agent
 StateDirectory=paneldns-agent
 StateDirectoryMode=0700
+# The accounts helper's export (D-41): the agent reads it and never writes
+# it. Root's 0750 already; read-only here as well, so the agent can't rename
+# the directory away either. "-": absent on a tarball install until the
+# helper first runs.
+ReadOnlyPaths=-/var/lib/paneldns-agent/accounts
 # Defence in depth on top of the ACLs: key material the agent must never
 # read. A leading "-" ignores paths that don't exist on this server.
 InaccessiblePaths=-/etc/rndc.key -/etc/bind/rndc.key -/etc/named/rndc.key -/etc/rndc.conf -/etc/bind/rndc.conf
