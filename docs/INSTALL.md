@@ -2,14 +2,21 @@
 
 The agent is published as signed `.deb` and `.rpm` packages at `https://packages.paneldns.com`
 (spec 7.1, 7.12). `apt` and `dnf` check every package and the repository metadata against the
-signing key, and refuse anything unsigned, tampered with or stale.
+signing keys, and refuse anything unsigned, tampered with or stale.
 
-**Signing key fingerprint:** `AAE3 B3B1 258C AAB0 ED1A  E1C3 697D 46A6 32CB 9283`
+Two signing keys (docs/DECISIONS.md D-40):
 
-Check it before trusting the key:
+| Key | Signs | Fingerprint |
+|---|---|---|
+| `gpg.key` (Ed25519) | `.deb` packages, the APT metadata, `SHA256SUMS`, and the YUM metadata | `AAE3 B3B1 258C AAB0 ED1A  E1C3 697D 46A6 32CB 9283` |
+| `gpg-rsa.key` (RSA 4096) | `.rpm` packages and the YUM metadata, from the next release | `727B 68E4 EF86 2694 0BD8  FEE1 802A 6630 0367 7AAB` |
+
+The `.rpm` packages are signed with an RSA key because RHEL 8's rpm can't read Ed25519 keys or
+signatures. Check a key before trusting it:
 
 ```sh
 curl -fsSL https://packages.paneldns.com/gpg.key | gpg --show-keys
+curl -fsSL https://packages.paneldns.com/gpg-rsa.key | gpg --show-keys
 ```
 
 ## Debian, Ubuntu
@@ -27,26 +34,45 @@ agent automatically, add to `/etc/apt/apt.conf.d/51paneldns`:
 Unattended-Upgrade::Origins-Pattern { "origin=PanelDNS,label=PanelDNS"; };
 ```
 
-## RHEL, Rocky, Alma 9 (dnf)
+## RHEL, Rocky Linux, AlmaLinux 8 and 9 (dnf)
+
+From the next release (the first whose `.rpm` packages are signed with the RSA key, D-40), the
+same commands work on EL8 and EL9:
 
 ```sh
-sudo rpm --import https://packages.paneldns.com/gpg.key
+sudo rpm --import https://packages.paneldns.com/gpg-rsa.key
 sudo curl -fsSLo /etc/yum.repos.d/paneldns.repo https://packages.paneldns.com/rpm/paneldns.repo
 sudo dnf install -y paneldns-agent
 ```
 
-The `.repo` file sets `gpgcheck=1`, `repo_gpgcheck=1` and `metadata_expire=1d`. With
-`dnf-automatic` (`upgrade_type = default`) updates arrive automatically.
+The `.repo` file sets `gpgcheck=1`, `repo_gpgcheck=1` and `metadata_expire=1d`, and its `gpgkey=`
+names `gpg-rsa.key` only: EL8's rpm can't import the Ed25519 key, and dnf stops the whole install
+when any key it imports from `gpgkey=` fails. Import `gpg-rsa.key`, not `gpg.key`: on EL8
+`rpm --import .../gpg.key` fails ("key 1 import failed"), so a command chained after it with
+`&&` never runs. With `dnf-automatic` (`upgrade_type = default`) updates arrive automatically.
 
-### RHEL, Rocky, Alma 8
+Until that release is out, the published packages are signed with the Ed25519 key only: EL9
+installs with `sudo rpm --import https://packages.paneldns.com/gpg.key` in place of the first
+line, and EL8 can't install from the repository. Don't work around this with `gpgcheck=0`.
 
-The package installs and runs on EL8 (systemd 239), but two things stand in the way
-(docs/DECISIONS.md D-38):
+**A server that added the repository before D-40** (EL9; its `/etc/yum.repos.d/paneldns.repo`
+names `gpg.key`) keeps verifying the metadata, which still carries an Ed25519 signature, but dnf
+refuses the first RSA-signed update ("The GPG keys listed for the "PanelDNS agent" repository
+are already installed but they are not correct for this package"). Once, on each such server:
 
-- **The repository doesn't work there yet.** EL8's rpm (4.14) can't read the Ed25519 signing key:
-  `rpm --import` fails with "key 1 import failed", and `dnf install` then refuses the signed
-  packages. Don't work around this with `gpgcheck=0`. EL8 is installable from the repository once
-  the packages are also signed with a key EL8's rpm can read.
+```sh
+sudo rpm --import https://packages.paneldns.com/gpg-rsa.key
+sudo curl -fsSLo /etc/yum.repos.d/paneldns.repo https://packages.paneldns.com/rpm/paneldns.repo
+```
+
+Versions published before D-40 stay signed with the Ed25519 key, so `dnf downgrade` to one of
+them needs `gpg.key` imported as well on EL9, and isn't possible on EL8.
+
+### RHEL, Rocky Linux, AlmaLinux 8
+
+The package installs and runs on EL8 (systemd 239, D-38), and installs from the repository from
+the next release (above). One thing to change on the server:
+
 - **The network deny list needs cgroup v2.** RHEL 8 boots with cgroup v1, where systemd silently
   skips the unit's `IPAddressDeny=`. The agent refuses those addresses itself (loopback and rndc,
   link-local and cloud metadata, private ranges; D-39), so its own connections stay within the
@@ -66,7 +92,7 @@ system call filter still apply.
 The rpm requires systemd 239 or later and refuses to install on EL7 (systemd 219): that systemd
 ignores most of the unit's sandbox, including `ProtectSystem=strict` and the network deny list,
 which has no equivalent there, and the agent can't start under its system call filter. EL7's rpm
-and GnuPG can't read the signing key either.
+and GnuPG can't read the Ed25519 key either.
 
 ## Enrol
 

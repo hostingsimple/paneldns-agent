@@ -5,7 +5,8 @@ name: release
 #   build             no secrets: GoReleaser builds .deb, .rpm, tarballs, SHA256SUMS
 #   attest            no secrets: build provenance for the tarballs and .debs
 #   sign-and-publish  environment release-signing (owner approval, v* tags only):
-#                     signs the .rpms, SHA256SUMS and the APT/YUM metadata, commits
+#                     signs the .rpms (RSA key), SHA256SUMS and the APT metadata
+#                     (Ed25519 key) and the YUM metadata (both keys, D-40), commits
 #                     them to hostingsimple/paneldns-packages with the deploy key,
 #                     creates the GitHub release
 #   attest-signed     no secrets: provenance for the signed .rpms and SHA256SUMS
@@ -34,7 +35,13 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  # Ed25519 (packaging/gpg.key): .deb, APT metadata, SHA256SUMS, YUM metadata.
   SIGNING_FINGERPRINT: AAE3B3B1258CAAB0ED1AE1C3697D46A632CB9283
+  # RSA (packaging/gpg-rsa.key): .rpm and YUM metadata; EL8's rpm 4.14 can't read Ed25519
+  # (D-38, D-40). RSA 4096, sign+certify primary, no subkey, expires 2029-11-28.
+  # check-keys.sh refuses to sign unless packaging/gpg-rsa.key is a real key with this
+  # fingerprint (so a placeholder there stops the release).
+  RPM_RSA_FINGERPRINT: 727B68E4EF8626940BD8FEE1802A663003677AAB
 
 jobs:
   build:
@@ -142,51 +149,36 @@ jobs:
         if: env.MODE == 'release'
         working-directory: dist
         run: sha256sum -c SHA256SUMS
-      - name: the published public key is the expected key
-        run: |
-          key=agent/packaging/gpg.key
-          if ! grep -q -- '-----BEGIN PGP PUBLIC KEY BLOCK-----' "$key"; then
-            echo "packaging/gpg.key is still a placeholder; add the public key first"; exit 1
-          fi
-          if grep -q -- 'PRIVATE KEY' "$key"; then echo "private key material in gpg.key"; exit 1; fi
-          fpr="$(gpg --batch --with-colons --show-keys "$key" | awk -F: '$1 == "fpr" { print $10; exit }')"
-          [ "$fpr" = "$SIGNING_FINGERPRINT" ] || { echo "gpg.key fingerprint $fpr != $SIGNING_FINGERPRINT"; exit 1; }
-      - name: import the signing subkey into a throw-away keyring
+      # Both keys (D-40). CI runs the same scripts against throw-away keys (ci.yml, signed-repo).
+      - name: the published public keys are the expected keys
         env:
+          AGENT: agent
+        run: sh agent/packaging/repo/check-keys.sh
+      # Ed25519: primary offline, signing subkey only. RSA: signs with its primary (D-40).
+      # The passphrases go to gpg-agent, never to a file.
+      - name: import the signing keys into a throw-away keyring
+        env:
+          GNUPGHOME: ${{ runner.temp }}/gnupg
           PACKAGES_SIGNING_KEY: ${{ secrets.PACKAGES_SIGNING_KEY }}
           PACKAGES_SIGNING_PASSPHRASE: ${{ secrets.PACKAGES_SIGNING_PASSPHRASE }}
+          PACKAGES_RPM_RSA_KEY: ${{ secrets.PACKAGES_RPM_RSA_KEY }}
+          PACKAGES_RPM_RSA_PASSPHRASE: ${{ secrets.PACKAGES_RPM_RSA_PASSPHRASE }}
         run: |
           set -eu
-          umask 077
-          export GNUPGHOME="$RUNNER_TEMP/gnupg"
-          mkdir -p "$GNUPGHOME"
-          printf '%s' "$PACKAGES_SIGNING_PASSPHRASE" > "$RUNNER_TEMP/passphrase"
-          printf '%s\n' "$PACKAGES_SIGNING_KEY" | gpg --batch --quiet --import
-          # The primary must be absent (offline): only "sec#" is accepted.
-          gpg --batch --with-colons --list-secret-keys "$SIGNING_FINGERPRINT" > "$RUNNER_TEMP/sec.txt"
-          awk -F: '$1 == "sec" { if ($15 != "#") { print "the primary secret key must stay offline"; exit 1 } }' "$RUNNER_TEMP/sec.txt"
-          awk -F: '$1 == "ssb" && $12 ~ /s/ && $15 != "#" { ok = 1 } END { exit !ok }' "$RUNNER_TEMP/sec.txt" \
-            || { echo "no usable signing subkey"; exit 1; }
           echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
-          echo "PASSFILE=$RUNNER_TEMP/passphrase" >> "$GITHUB_ENV"
-      - name: sign the rpm packages
+          sh agent/packaging/repo/import-keys.sh
+      - name: sign the rpm packages with the RSA key
         if: env.MODE == 'release'
-        run: |
-          set -eu
-          rpmsign --define "_gpg_name $SIGNING_FINGERPRINT" --define "_gpg_path $GNUPGHOME" \
-            --define "_gpg_sign_cmd_extra_args --batch --pinentry-mode loopback --passphrase-file $PASSFILE" \
-            --addsign dist/*.rpm
-          db="$(mktemp -d)"
-          rpmkeys --dbpath "$db" --import agent/packaging/gpg.key
-          rpmkeys --dbpath "$db" --checksig dist/*.rpm | tee "$RUNNER_TEMP/checksig.txt"
-          if grep -v 'digests signatures OK' "$RUNNER_TEMP/checksig.txt"; then exit 1; fi
+        env:
+          AGENT: agent
+        run: sh agent/packaging/repo/sign-rpms.sh dist/*.rpm
       - name: signed checksums
         if: env.MODE == 'release'
         working-directory: dist
         run: |
           set -eu
           sha256sum -- *.tar.gz *.deb *.rpm > SHA256SUMS
-          gpg --batch --yes --pinentry-mode loopback --passphrase-file "$PASSFILE" \
+          gpg --batch --yes --pinentry-mode loopback \
             --local-user "$SIGNING_FINGERPRINT" --armor --detach-sign --output SHA256SUMS.asc SHA256SUMS
           gpg --batch --verify SHA256SUMS.asc SHA256SUMS
       - name: clone paneldns-packages with the deploy key
@@ -219,6 +211,7 @@ jobs:
           AGENT: ${{ github.workspace }}/agent
           DIST: ${{ github.workspace }}/dist
           SIGN_FPR: ${{ env.SIGNING_FINGERPRINT }}
+          RPM_FPR: ${{ env.RPM_RSA_FINGERPRINT }}
         run: sh agent/packaging/repo/publish.sh
       - name: commit and push to paneldns-packages
         working-directory: packages
@@ -253,11 +246,12 @@ jobs:
             dist/*.rpm
             dist/SHA256SUMS
             dist/SHA256SUMS.asc
-      - name: delete the keyring, passphrase and deploy key
+      # Stopping gpg-agent drops the cached passphrases.
+      - name: delete the keyring, the agent's passphrases and the deploy key
         if: always()
         run: |
           if [ -n "${GNUPGHOME:-}" ]; then gpgconf --kill all || true; fi
-          rm -rf "$RUNNER_TEMP/gnupg" "$RUNNER_TEMP/passphrase" "$RUNNER_TEMP/deploy_key" "$RUNNER_TEMP/sec.txt"
+          rm -rf "$RUNNER_TEMP/gnupg" "$RUNNER_TEMP/deploy_key"
 
   attest-signed:
     name: attest signed packages

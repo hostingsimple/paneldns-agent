@@ -7,21 +7,21 @@
 #   MODE        release (add the packages in $DIST) or resign (metadata only)
 #   DIST        directory with the signed .deb and .rpm files (release mode)
 #   REPO        checkout of paneldns-packages to update
-#   AGENT       checkout of paneldns-agent (for gpg.key and paneldns.repo)
-#   SIGN_FPR    fingerprint of the signing key's primary (gpg picks the subkey)
-#   PASSFILE    file holding the subkey passphrase
-#   GNUPGHOME   the throw-away keyring
+#   AGENT       checkout of paneldns-agent (for gpg.key, gpg-rsa.key and paneldns.repo)
+#   SIGN_FPR    primary of the Ed25519 key (gpg picks the subkey): APT and YUM metadata
+#   RPM_FPR     primary of the RSA key: YUM metadata (D-40); the rpms are signed before this
+#   GNUPGHOME   the throw-away keyring of import-keys.sh, passphrases cached in gpg-agent
 #   KEEP        versions kept per architecture and format (default 5)
 #   VALID_DAYS  APT Valid-Until, in days (default 30; spec 7.10, owner decision 2026-11-21)
 set -eu
 
-: "${MODE:?}" "${REPO:?}" "${AGENT:?}" "${SIGN_FPR:?}" "${PASSFILE:?}" "${GNUPGHOME:?}"
+: "${MODE:?}" "${REPO:?}" "${AGENT:?}" "${SIGN_FPR:?}" "${RPM_FPR:?}" "${GNUPGHOME:?}"
 KEEP="${KEEP:-5}"
 VALID_DAYS="${VALID_DAYS:-30}"
 
+# APT stays on the Ed25519 key alone (D-40).
 gpgsign() {
-	gpg --batch --yes --pinentry-mode loopback --passphrase-file "$PASSFILE" \
-		--local-user "$SIGN_FPR" --digest-algo SHA512 "$@"
+	gpg --batch --yes --pinentry-mode loopback --local-user "$SIGN_FPR" --digest-algo SHA512 "$@"
 }
 
 cd "$REPO"
@@ -95,15 +95,13 @@ fi
 
 # ---- YUM ---------------------------------------------------------------
 # Clients expire the metadata after a day (metadata_expire=1d in
-# paneldns.repo) and check repomd.xml.asc (repo_gpgcheck=1).
-for d in rpm/x86_64 rpm/aarch64; do
-	rm -rf "$d/repodata"
-	createrepo_c --quiet --general-compress-type=gz "$d"
-	gpgsign --armor --detach-sign --output "$d/repodata/repomd.xml.asc" "$d/repodata/repomd.xml"
-done
+# paneldns.repo) and check repomd.xml.asc (repo_gpgcheck=1). repomd.xml.asc carries an RSA
+# and an Ed25519 signature (D-40); resign mode rebuilds and re-signs it the same way.
+sh "$AGENT/packaging/repo/yum-metadata.sh" rpm/x86_64 rpm/aarch64
 
 # ---- Static files --------------------------------------------------------
 cp "$AGENT/packaging/gpg.key" gpg.key
+cp "$AGENT/packaging/gpg-rsa.key" gpg-rsa.key
 cp "$AGENT/packaging/repo/paneldns.repo" rpm/paneldns.repo
 printf 'packages.paneldns.com\n' > CNAME
 cat > README.md <<'EOF'
@@ -116,13 +114,24 @@ do not edit it by hand. Install instructions:
 https://github.com/hostingsimple/paneldns-agent/blob/main/docs/INSTALL.md
 EOF
 
-# Self-check: the metadata verifies against the published public key.
+# Self-check: the APT metadata verifies against gpg.key, and repomd.xml.asc holds a good
+# signature from each published key, each checked in a keyring that holds only that key
+# (VALIDSIG's last field is the primary's fingerprint).
 check="$(mktemp -d)"
-gpg --homedir "$check" --batch --quiet --import gpg.key
-gpg --homedir "$check" --batch --verify apt/dists/stable/InRelease
-gpg --homedir "$check" --batch --verify apt/dists/stable/Release.gpg apt/dists/stable/Release
+mkdir "$check/ed" "$check/rsa"
+gpg --homedir "$check/ed" --batch --quiet --import gpg.key
+gpg --homedir "$check/rsa" --batch --quiet --import gpg-rsa.key
+gpg --homedir "$check/ed" --batch --verify apt/dists/stable/InRelease
+gpg --homedir "$check/ed" --batch --verify apt/dists/stable/Release.gpg apt/dists/stable/Release
 for d in rpm/x86_64 rpm/aarch64; do
-	gpg --homedir "$check" --batch --verify "$d/repodata/repomd.xml.asc" "$d/repodata/repomd.xml"
+	for k in "ed $SIGN_FPR" "rsa $RPM_FPR"; do
+		set -- $k
+		gpg --homedir "$check/$1" --batch --status-fd 1 --verify \
+			"$d/repodata/repomd.xml.asc" "$d/repodata/repomd.xml" > "$check/status" 2>/dev/null || true
+		grep -q "^\[GNUPG:\] VALIDSIG .* $2\$" "$check/status" \
+			|| { echo "$d/repodata/repomd.xml.asc has no good signature by $2" >&2; exit 1; }
+	done
+	echo "$d/repodata/repomd.xml.asc: signed by $RPM_FPR and $SIGN_FPR"
 done
 rm -rf "$check"
 echo "repository tree updated (mode $MODE, Valid-Until in $VALID_DAYS days)"

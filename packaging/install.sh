@@ -3,7 +3,9 @@
 #
 # Read this script before you run it; it does what docs/INSTALL.md lists,
 # plus one check: it refuses the signing key unless its fingerprint is the
-# one printed below and in the PanelDNS dashboard. Don't pipe it into a
+# one printed below and in the PanelDNS dashboard (Debian and Ubuntu: the
+# Ed25519 key, gpg.key; RHEL family: the RSA key, gpg-rsa.key, which EL8's
+# rpm can read, docs/DECISIONS.md D-40). Don't pipe it into a
 # shell from the network: download it, read it, then run it as root.
 #
 #   sh install.sh                     # add the repository and install
@@ -15,6 +17,8 @@
 set -eu
 
 FINGERPRINT=AAE3B3B1258CAAB0ED1AE1C3697D46A632CB9283
+# The RSA key's fingerprint; a placeholder until the key is published.
+RPM_RSA_FINGERPRINT=727B68E4EF8626940BD8FEE1802A663003677AAB
 BASE=https://packages.paneldns.com
 
 url="" code=""
@@ -38,15 +42,19 @@ command -v gpg >/dev/null || { echo "gpg is required (apt install gnupg / dnf in
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp/gpg.key" "$BASE/gpg.key"
-got="$(gpg --batch --with-colons --show-keys "$tmp/gpg.key" | awk -F: '$1 == "fpr" { print $10; exit }')"
-if [ "$got" != "$FINGERPRINT" ]; then
-	echo "signing key fingerprint is '$got', expected $FINGERPRINT: refusing" >&2
-	exit 1
-fi
-echo "signing key $FINGERPRINT verified"
+# fetch_key FILE FINGERPRINT: downloads $BASE/FILE to $tmp/FILE and refuses any other key.
+fetch_key() {
+	curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp/$1" "$BASE/$1"
+	got="$(gpg --batch --with-colons --show-keys "$tmp/$1" | awk -F: '$1 == "fpr" { print $10; exit }')"
+	if [ "$got" != "$2" ]; then
+		echo "signing key $1 has fingerprint '$got', expected $2: refusing" >&2
+		exit 1
+	fi
+	echo "signing key $1 ($2) verified"
+}
 
 if command -v apt-get >/dev/null; then
+	fetch_key gpg.key "$FINGERPRINT"
 	gpg --batch --yes --dearmor -o /usr/share/keyrings/paneldns.gpg "$tmp/gpg.key"
 	chmod 0644 /usr/share/keyrings/paneldns.gpg
 	echo "deb [signed-by=/usr/share/keyrings/paneldns.gpg] $BASE/apt stable main" > /etc/apt/sources.list.d/paneldns.list
@@ -55,7 +63,11 @@ if command -v apt-get >/dev/null; then
 elif command -v dnf >/dev/null || command -v yum >/dev/null; then
 	pm=dnf
 	command -v dnf >/dev/null || pm=yum
-	rpm --import "$tmp/gpg.key"
+	case "$RPM_RSA_FINGERPRINT" in
+		SET-*) echo "the RSA signing key's fingerprint is not set in this script yet (D-40): refusing" >&2; exit 1 ;;
+	esac
+	fetch_key gpg-rsa.key "$RPM_RSA_FINGERPRINT"
+	rpm --import "$tmp/gpg-rsa.key"
 	curl -fsSL --proto '=https' --tlsv1.2 -o /etc/yum.repos.d/paneldns.repo "$BASE/rpm/paneldns.repo"
 	"$pm" install -y paneldns-agent
 else

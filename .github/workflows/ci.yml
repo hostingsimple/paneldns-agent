@@ -157,7 +157,7 @@ jobs:
           cache: false
       - name: shell scripts parse as POSIX sh
         run: |
-          for f in packaging/scripts/*.sh packaging/repo/publish.sh packaging/install.sh packaging/ci/*.sh; do
+          for f in packaging/scripts/*.sh packaging/repo/*.sh packaging/install.sh packaging/ci/*.sh; do
             sh -n "$f"
           done
       - name: install GoReleaser (pinned, checksum verified)
@@ -218,3 +218,190 @@ jobs:
           systemd-analyze security paneldns-agent.service --no-pager || true
           systemd-analyze security paneldns-agent-acl.service --no-pager || true
           sudo dpkg -r paneldns-agent
+
+  # D-40: the release's signing scripts, run against THROW-AWAY keys generated in the job (no
+  # secrets), and the result installed with dnf on EL8 and EL9 with gpgcheck=1 and
+  # repo_gpgcheck=1 from the published paneldns.repo, served over HTTP from the runner.
+  signed-repo:
+    name: signed YUM repository on EL8 and EL9 (throw-away keys)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      # The same digests as the packages job.
+      ALMA8_IMAGE: almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
+      ALMA_IMAGE: almalinux:9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047
+      ROCKY8_IMAGE: rockylinux:8@sha256:bb506c7fb739275cb4af329f8ff21c558af43b4398bf1bb3d93ae417dac92732
+      ROCKY9_IMAGE: rockylinux:9@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: install GoReleaser (pinned, checksum verified)
+        run: sh packaging/ci/install-goreleaser.sh "$RUNNER_TEMP/bin"
+      - name: snapshot build (no signing, no publishing)
+        run: '"$RUNNER_TEMP/bin/goreleaser" release --snapshot --clean --skip=publish'
+      - name: install the signing tools the release job installs
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gnupg rpm createrepo-c apt-utils
+      - name: the real gpg-rsa.key is pinned, or a placeholder that stops the release
+        run: |
+          set -eu
+          pinned() { awk -v k="$1:" '$1 == k { print $2; exit }' .github/workflows/release.yml; }
+          export AGENT=. SIGNING_FINGERPRINT="$(pinned SIGNING_FINGERPRINT)" RPM_RSA_FINGERPRINT="$(pinned RPM_RSA_FINGERPRINT)"
+          if grep -q -- '-----BEGIN PGP PUBLIC KEY BLOCK-----' packaging/gpg-rsa.key; then
+            sh packaging/repo/check-keys.sh
+          else
+            if sh packaging/repo/check-keys.sh > "$RUNNER_TEMP/check.txt" 2>&1; then
+              echo "check-keys.sh accepted the placeholder"; exit 1
+            fi
+            cat "$RUNNER_TEMP/check.txt"
+            grep -q 'packaging/gpg-rsa.key is still a placeholder' "$RUNNER_TEMP/check.txt"
+            echo "OK: the release refuses to sign until the RSA key is added"
+          fi
+          # install.sh pins the same two fingerprints.
+          grep -qx "FINGERPRINT=$SIGNING_FINGERPRINT" packaging/install.sh
+          grep -qx "RPM_RSA_FINGERPRINT=$RPM_RSA_FINGERPRINT" packaging/install.sh
+      - name: generate throw-away Ed25519, RSA and attacker keys
+        run: |
+          set -eu
+          sh packaging/ci/throwaway-keys.sh "$RUNNER_TEMP/keys"
+          # A copy of this checkout that publishes the throw-away public keys.
+          cp -a . "$RUNNER_TEMP/agent"
+          cp "$RUNNER_TEMP/keys/ed.pub" "$RUNNER_TEMP/agent/packaging/gpg.key"
+          cp "$RUNNER_TEMP/keys/rsa.pub" "$RUNNER_TEMP/agent/packaging/gpg-rsa.key"
+          {
+            echo "AGENT=$RUNNER_TEMP/agent"
+            echo "SIGNING_FINGERPRINT=$(cat "$RUNNER_TEMP/keys/ed.fpr")"
+            echo "RPM_RSA_FINGERPRINT=$(cat "$RUNNER_TEMP/keys/rsa.fpr")"
+            echo "RSA_KEYID=$(cat "$RUNNER_TEMP/keys/rsa.keyid")"
+          } >> "$GITHUB_ENV"
+      - name: check-keys.sh accepts the throw-away keys and refuses wrong ones
+        run: |
+          set -eu
+          sh packaging/repo/check-keys.sh
+          refused() { # WANT, then environment assignments
+            want="$1"; shift
+            if env "$@" sh packaging/repo/check-keys.sh > "$RUNNER_TEMP/check.txt" 2>&1; then
+              echo "check-keys.sh accepted: $*"; exit 1
+            fi
+            grep -q -- "$want" "$RUNNER_TEMP/check.txt" || { cat "$RUNNER_TEMP/check.txt"; echo "refused, but not with '$want'"; exit 1; }
+            echo "refused ($*): $(tail -n 1 "$RUNNER_TEMP/check.txt")"
+          }
+          refused 'is not a fingerprint' RPM_RSA_FINGERPRINT=SET-TO-THE-RSA-KEY-FINGERPRINT
+          refused 'gpg-rsa.key fingerprint' RPM_RSA_FINGERPRINT="$SIGNING_FINGERPRINT"
+          refused 'gpg.key fingerprint' SIGNING_FINGERPRINT="$RPM_RSA_FINGERPRINT"
+          mkdir -p "$RUNNER_TEMP/swapped/packaging"
+          cp "$RUNNER_TEMP/keys/ed.pub" "$RUNNER_TEMP/swapped/packaging/gpg.key"
+          cp "$RUNNER_TEMP/keys/ed.pub" "$RUNNER_TEMP/swapped/packaging/gpg-rsa.key"
+          refused 'expected algorithm 1' AGENT="$RUNNER_TEMP/swapped" RPM_RSA_FINGERPRINT="$SIGNING_FINGERPRINT"
+          cat "$RUNNER_TEMP/keys/rsa.pub" "$RUNNER_TEMP/keys/attacker.pub" > "$RUNNER_TEMP/swapped/packaging/gpg-rsa.key"
+          refused 'must hold exactly one' AGENT="$RUNNER_TEMP/swapped"
+          echo 'PLACEHOLDER - not a key.' > "$RUNNER_TEMP/swapped/packaging/gpg-rsa.key"
+          refused 'gpg-rsa.key is still a placeholder' AGENT="$RUNNER_TEMP/swapped"
+      - name: import-keys.sh refuses an online Ed25519 primary, an empty secret and a wrong passphrase
+        run: |
+          set -eu
+          k="$RUNNER_TEMP/keys"
+          printf 'full-primary' > "$RUNNER_TEMP/full.pass"
+          GNUPGHOME="$RUNNER_TEMP/gnupg-full"
+          export GNUPGHOME
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --quiet --pinentry-mode loopback --passphrase-file "$RUNNER_TEMP/full.pass" \
+            --quick-generate-key "Full <full@paneldns.test>" rsa3072 default 1d
+          full_fpr="$(gpg --batch --with-colons --list-keys full@paneldns.test | awk -F: '$1 == "fpr" { print $10; exit }')"
+          full="$(gpg --batch --pinentry-mode loopback --passphrase-file "$RUNNER_TEMP/full.pass" --armor --export-secret-keys "$full_fpr")"
+          gpgconf --kill all
+          n=0
+          refused() { # WANT, then environment assignments over the throw-away keys
+            want="$1"; shift
+            n=$((n + 1))
+            home="$RUNNER_TEMP/gnupg-try$n"
+            if env GNUPGHOME="$home" \
+                PACKAGES_SIGNING_KEY="$(cat "$k/ed.sec")" PACKAGES_SIGNING_PASSPHRASE="$(cat "$k/ed.pass")" \
+                PACKAGES_RPM_RSA_KEY="$(cat "$k/rsa.sec")" PACKAGES_RPM_RSA_PASSPHRASE="$(cat "$k/rsa.pass")" \
+                "$@" sh packaging/repo/import-keys.sh > "$RUNNER_TEMP/import.txt" 2>&1; then
+              echo "import-keys.sh accepted: $want"; exit 1
+            fi
+            GNUPGHOME="$home" gpgconf --kill all || true
+            grep -q -- "$want" "$RUNNER_TEMP/import.txt" || { cat "$RUNNER_TEMP/import.txt"; echo "refused, but not with '$want'"; exit 1; }
+            echo "refused: $(tail -n 1 "$RUNNER_TEMP/import.txt")"
+          }
+          # The Ed25519 primary must stay offline; the RSA key may sign with its primary.
+          refused 'primary must stay offline' SIGNING_FINGERPRINT="$full_fpr" PACKAGES_SIGNING_KEY="$full" PACKAGES_SIGNING_PASSPHRASE=full-primary
+          refused 'PACKAGES_RPM_RSA_KEY secret is empty' PACKAGES_RPM_RSA_KEY=
+          refused 'PACKAGES_RPM_RSA_KEY passphrase secret is empty' PACKAGES_RPM_RSA_PASSPHRASE=
+          refused 'passphrase does not unlock' PACKAGES_RPM_RSA_PASSPHRASE=wrong
+          refused 'holds no secret key' PACKAGES_RPM_RSA_KEY="$(cat "$k/attacker.sec")" PACKAGES_RPM_RSA_PASSPHRASE="$(cat "$k/attacker.pass")"
+      - name: import the throw-away subkeys (the release's import-keys.sh)
+        run: |
+          set -eu
+          k="$RUNNER_TEMP/keys"
+          echo "GNUPGHOME=$RUNNER_TEMP/gnupg" >> "$GITHUB_ENV"
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          PACKAGES_SIGNING_KEY="$(cat "$k/ed.sec")" PACKAGES_SIGNING_PASSPHRASE="$(cat "$k/ed.pass")" \
+          PACKAGES_RPM_RSA_KEY="$(cat "$k/rsa.sec")" PACKAGES_RPM_RSA_PASSPHRASE="$(cat "$k/rsa.pass")" \
+            sh packaging/repo/import-keys.sh
+          # The attacker key, for the refusal tests only.
+          gpg --batch --quiet --import "$k/attacker.sec"
+          for g in $(gpg --batch --with-colons --with-keygrip --list-secret-keys "$(cat "$k/attacker.fpr")" \
+              | awk -F: '$1 == "sec" || $1 == "ssb" { s = ($12 ~ /s/ && $15 != "#") } $1 == "grp" && s { print $10; s = 0 }'); do
+            "$(gpgconf --list-dirs libexecdir)/gpg-preset-passphrase" --preset "$g" < "$k/attacker.pass"
+          done
+          gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "sec" || $1 == "ssb" { print $1, $5, $12, $15 }'
+      - name: sign the rpms (the release's sign-rpms.sh)
+        run: sh packaging/repo/sign-rpms.sh dist/*.rpm
+      - name: publish (release mode), then re-sign (resign mode), with the release's publish.sh
+        run: |
+          set -eu
+          export REPO="$RUNNER_TEMP/packages" DIST="$PWD/dist" SIGN_FPR="$SIGNING_FINGERPRINT" RPM_FPR="$RPM_RSA_FINGERPRINT"
+          mkdir "$REPO"
+          MODE=release sh packaging/repo/publish.sh
+          cp "$REPO/rpm/x86_64/repodata/repomd.xml.asc" "$RUNNER_TEMP/release.asc"
+          sleep 2
+          MODE=resign sh packaging/repo/publish.sh
+          if cmp -s "$REPO/rpm/x86_64/repodata/repomd.xml.asc" "$RUNNER_TEMP/release.asc"; then
+            echo "resign mode did not re-sign repomd.xml"; exit 1
+          fi
+          # repomd.xml.asc: two signature packets, RSA (algo 1) first. APT: one, Ed25519 (22).
+          gpg --batch --list-packets "$REPO/rpm/x86_64/repodata/repomd.xml.asc" | grep '^:signature packet:'
+          [ "$(gpg --batch --list-packets "$REPO/rpm/x86_64/repodata/repomd.xml.asc" | grep '^:signature packet:' | sed 's/.*algo \([0-9]*\).*/\1/' | tr '\n' ' ')" = "1 22 " ]
+          [ "$(gpg --batch --list-packets "$REPO/apt/dists/stable/Release.gpg" | grep '^:signature packet:' | sed 's/.*algo \([0-9]*\).*/\1/' | tr '\n' ' ')" = "22 " ]
+          cmp "$REPO/gpg-rsa.key" "$AGENT/packaging/gpg-rsa.key"
+          cmp "$REPO/gpg.key" "$AGENT/packaging/gpg.key"
+          cmp "$REPO/rpm/paneldns.repo" packaging/repo/paneldns.repo
+          find "$REPO" -maxdepth 3 -not -path '*/apt/pool/*' | sort
+      - name: build the tampered trees
+        run: |
+          SIGN_FPR="$SIGNING_FINGERPRINT" RPM_FPR="$RPM_RSA_FINGERPRINT" \
+            sh packaging/ci/yum-variants.sh "$RUNNER_TEMP/packages" "$RUNNER_TEMP/www" "$(cat "$RUNNER_TEMP/keys/attacker.fpr")"
+      - name: dnf on AlmaLinux 8 and 9, Rocky Linux 8 and 9, over HTTP
+        run: |
+          set -eu
+          python3 -m http.server 8080 --bind 127.0.0.1 --directory "$RUNNER_TEMP/www" > "$RUNNER_TEMP/http.log" 2>&1 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            curl -fsS -o /dev/null http://127.0.0.1:8080/good/gpg-rsa.key && break
+            sleep 1
+          done
+          for v in ALMA8 ALMA ROCKY8 ROCKY9; do
+            eval img=\$${v}_IMAGE
+            echo "::group::$v"
+            rc=0
+            docker run --rm --network host -e RSA_KEYID -v "$PWD/packaging/ci:/ci:ro" "$img" \
+              sh /ci/test-yum-repo.sh http://127.0.0.1:8080 || rc=$?
+            echo "::endgroup::"
+            [ "$rc" = 0 ] || { echo "test-yum-repo.sh failed on $v"; exit "$rc"; }
+          done
+      - name: delete the throw-away keys
+        if: always()
+        run: |
+          if [ -n "${GNUPGHOME:-}" ]; then gpgconf --kill all || true; fi
+          find "$RUNNER_TEMP" -maxdepth 1 \( -name 'gnupg*' -o -name keys -o -name 'full.pass' \) -exec rm -r {} +
