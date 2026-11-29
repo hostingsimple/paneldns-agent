@@ -418,3 +418,24 @@ func TestBINDFallbackCapsZoneSize(t *testing.T) {
 		t.Fatalf("oversized zone: %v", err)
 	}
 }
+
+// Review L-7: named's lexer reads an escaped space or quote as part of an
+// $INCLUDE name, which the allow-list check would read differently, so a
+// backslash there is refused before named-compilezone runs.
+func TestBINDRefusesBackslashInclude(t *testing.T) {
+	m := newFS()
+	m.put("/var/named/example.com.db", strings.Replace(exampleCom, "$INCLUDE inc/www.db\n", "$INCLUDE inc/www.db\\ /etc/passwd\n", 1))
+	b := m.bind(&BIND{ConfFile: "/etc/named.conf", Compilezone: "/usr/sbin/named-compilezone"})
+	ran := false
+	b.Run = func(context.Context, []string) ([]byte, []byte, error) { ran = true; return nil, nil, os.ErrInvalid }
+	l, err := b.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Read(context.Background(), l.Zones[0]); err == nil || !strings.Contains(err.Error(), "backslash") {
+		t.Errorf("got %v, want a backslash refusal", err)
+	}
+	if ran {
+		t.Error("named-compilezone ran on a zone with an escaped $INCLUDE name")
+	}
+}

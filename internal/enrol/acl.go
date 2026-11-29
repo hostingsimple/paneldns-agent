@@ -13,6 +13,7 @@ import (
 
 	"github.com/hostingsimple/paneldns-agent/internal/config"
 	"github.com/hostingsimple/paneldns-agent/internal/namedconf"
+	"github.com/hostingsimple/paneldns-agent/internal/safefs"
 )
 
 // ACLPlan is the read access the agent needs (spec 7.9): POSIX ACL entries
@@ -307,7 +308,13 @@ func sortedKeys(m map[string]bool) []string {
 	return out
 }
 
-func readRooted(p string) ([]byte, error) { return os.ReadFile(rooted(p)) }
+// readRooted reads a config or zone file as root, before anything has
+// decided whether to trust it: a regular file only, at most
+// namedconf.MaxFileSize, and never blocking on a FIFO someone with write
+// access to a zone directory left at the name (review L-5).
+func readRooted(p string) ([]byte, error) {
+	return safefs.ReadRegular(rooted(p), namedconf.MaxFileSize)
+}
 
 func globRooted(p string) ([]string, error) {
 	m, err := filepath.Glob(rooted(p))

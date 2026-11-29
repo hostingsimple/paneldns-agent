@@ -8,10 +8,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/hostingsimple/paneldns-agent/internal/protocol"
+	"github.com/hostingsimple/paneldns-agent/internal/safefs"
 	"github.com/hostingsimple/paneldns-agent/internal/zonefile"
 )
 
@@ -190,70 +192,229 @@ func readSmall(p string) ([]byte, error) {
 	return os.ReadFile(p)
 }
 
-// Inbox lists the spooled edits for the root helper: regular files owned
-// by uid (the agent user), no larger than MaxSpoolFile. ownedBy reports a
-// file's owner (fileUID on Unix; tests replace it).
-func Inbox(stateDir string, uid int, ownedBy func(fs.FileInfo) int) ([]protocol.Writeback, []string, error) {
-	dir := filepath.Join(stateDir, InboxDir)
-	ents, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil, nil
+// Spool is the root helper's side of the spool (D-42). The agent user owns
+// the state directory and everything the agent writes in it, so the helper
+// never uses a path there: the state directory, writeback/ and inbox/ are
+// opened once, without following a link, and checked to be directories the
+// agent user owns; every file is then read, created, renamed and removed
+// relative to those descriptors, never through a link, and checked on its
+// own descriptor (regular, the agent's, one link, at most MaxSpoolFile).
+type Spool struct {
+	state, wb, inbox *safefs.Dir
+	uid, gid         int
+}
+
+// SpooledEdit is one edit read from the inbox.
+type SpooledEdit struct {
+	Writeback protocol.Writeback
+	name      string
+}
+
+// OpenSpool opens stateDir's spool for the root helper. uid and gid are the
+// agent user's. With no spool directory yet there is nothing to do: the
+// result has no inbox.
+func OpenSpool(stateDir string, uid, gid int) (*Spool, error) {
+	s := &Spool{uid: uid, gid: gid}
+	var err error
+	if s.state, err = s.agentDir(nil, stateDir); err != nil {
+		return nil, err
+	}
+	if s.wb, err = s.agentDir(s.state, SpoolDir); err != nil {
+		s.Close()
+		if errors.Is(err, fs.ErrNotExist) {
+			return &Spool{uid: uid, gid: gid}, nil
+		}
+		return nil, err
+	}
+	if s.inbox, err = s.agentDir(s.wb, "inbox"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// agentDir opens a directory the agent user owns (parent nil: path).
+func (s *Spool) agentDir(parent *safefs.Dir, name string) (*safefs.Dir, error) {
+	var d *safefs.Dir
+	var err error
+	if parent == nil {
+		d, err = safefs.OpenDir(name)
+	} else {
+		d, err = parent.OpenDir(name)
 	}
 	if err != nil {
-		return nil, nil, err
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w (not a directory, or a symbolic link: never followed)", err)
 	}
-	var ws []protocol.Writeback
-	var paths []string
-	for _, e := range ents {
-		if !strings.HasSuffix(e.Name(), ".json") {
+	fi, err := d.Info()
+	if err == nil && (!fi.IsDir() || fi.UID != s.uid) {
+		err = fmt.Errorf("%s is not a directory the agent user owns (owner uid %d)", d.Name(), fi.UID)
+	}
+	if err != nil {
+		d.Close()
+		return nil, err
+	}
+	return d, nil
+}
+
+// Close releases the descriptors.
+func (s *Spool) Close() {
+	for _, d := range []*safefs.Dir{s.inbox, s.wb, s.state} {
+		d.Close()
+	}
+}
+
+func (s *Spool) jsonNames() ([]string, error) {
+	if s.inbox == nil {
+		return nil, nil
+	}
+	names, err := s.inbox.Names()
+	if err != nil {
+		return nil, err
+	}
+	out := names[:0]
+	for _, n := range names {
+		if strings.HasSuffix(n, ".json") {
+			out = append(out, n)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// Edits returns up to MaxPerPull spooled edits. An entry that is not a
+// regular file the agent user owns with one link and at most MaxSpoolFile
+// bytes, or doesn't parse, or isn't named after its id, is removed, never
+// acted on (the entry itself: a link is removed, not followed).
+func (s *Spool) Edits() ([]SpooledEdit, error) {
+	names, err := s.jsonNames()
+	if err != nil {
+		return nil, err
+	}
+	var out []SpooledEdit
+	for _, n := range names {
+		w, ok := s.read(n)
+		if !ok {
+			s.inbox.Remove(n)
 			continue
 		}
-		p := filepath.Join(dir, e.Name())
-		fi, err := os.Lstat(p)
-		if err != nil || !fi.Mode().IsRegular() || fi.Size() > MaxSpoolFile || ownedBy(fi) != uid {
-			os.Remove(p) // never acted on: not the agent's, or not a plain file
-			continue
-		}
-		b, err := os.ReadFile(p)
-		var w protocol.Writeback
-		if err != nil || json.Unmarshal(b, &w) != nil || spoolName(w.ID) != e.Name() {
-			os.Remove(p)
-			continue
-		}
-		ws = append(ws, w)
-		paths = append(paths, p)
-		if len(ws) >= MaxPerPull {
+		out = append(out, SpooledEdit{Writeback: w, name: n})
+		if len(out) >= MaxPerPull {
 			break
 		}
 	}
-	return ws, paths, nil
+	return out, nil
 }
 
-// WriteResult stores a result for the agent to acknowledge, owned by
-// uid:gid so the agent can read and remove it.
-func WriteResult(stateDir string, r protocol.WritebackResult, uid, gid int) error {
-	dir := filepath.Join(stateDir, OutboxDir)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return err
+func (s *Spool) read(name string) (protocol.Writeback, bool) {
+	var w protocol.Writeback
+	f, fi, err := s.inbox.Open(name)
+	if err != nil {
+		return w, false
 	}
-	if uid >= 0 {
-		if err := os.Lchown(dir, uid, gid); err != nil {
-			return err
+	defer f.Close()
+	if !fi.IsRegular() || fi.UID != s.uid || fi.Nlink != 1 || fi.Size > MaxSpoolFile {
+		return w, false
+	}
+	b, err := safefs.ReadAllLimit(f, MaxSpoolFile, name)
+	if err != nil || json.Unmarshal(b, &w) != nil || spoolName(w.ID) != name {
+		return w, false
+	}
+	return w, true
+}
+
+// Take removes a spooled edit: before it is made, so it is made at most once.
+func (s *Spool) Take(e SpooledEdit) error { return s.inbox.Remove(e.name) }
+
+// Discard removes every spooled edit unread (WRITEBACK off: the helper acts
+// on nothing the agent wrote) and returns how many there were.
+func (s *Spool) Discard() (int, error) {
+	names, err := s.jsonNames()
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, name := range names {
+		if s.inbox.Remove(name) == nil {
+			n++
 		}
 	}
+	return n, nil
+}
+
+// WriteResult stores a result for the agent to acknowledge in
+// writeback/outbox, owned by the agent user so it can read and remove it:
+// created new (O_EXCL, never through a link), chowned on its descriptor,
+// then renamed into place, all relative to the outbox's descriptor.
+func (s *Spool) WriteResult(r protocol.WritebackResult) error {
+	if s.wb == nil {
+		return errors.New("no spool directory")
+	}
+	if !ValidNonce(r.Nonce) || r.ID <= 0 {
+		return errors.New("the result has no valid id and nonce")
+	}
+	out, err := s.outbox()
+	if err != nil {
+		return err
+	}
+	defer out.Close()
 	b, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
-	p := filepath.Join(dir, spoolName(r.ID))
-	if err := os.WriteFile(p+".tmp", b, 0o640); err != nil {
+	name := spoolName(r.ID)
+	tmp := name + ".tmp"
+	if err := out.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if uid >= 0 {
-		if err := os.Lchown(p+".tmp", uid, gid); err != nil {
-			os.Remove(p + ".tmp")
-			return err
-		}
+	f, err := out.Create(tmp, 0o640)
+	if err != nil {
+		return err
 	}
-	return os.Rename(p+".tmp", p)
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Chown(s.uid, s.gid)
+	}
+	if err == nil {
+		err = f.Chmod(0o640) // the unit's UMask=0077
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		out.Remove(tmp)
+		return err
+	}
+	return out.Rename(tmp, name)
+}
+
+// outbox opens writeback/outbox, making it when missing; it is the agent
+// user's (it reads and removes the results), so one root made is given to
+// it, on its descriptor.
+func (s *Spool) outbox() (*safefs.Dir, error) {
+	const name = "outbox"
+	d, err := s.wb.OpenDir(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		if err := s.wb.Mkdir(name, 0o750); err != nil && !errors.Is(err, fs.ErrExist) {
+			return nil, err
+		}
+		d, err = s.wb.OpenDir(name)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w (not a directory, or a symbolic link: never followed)", err)
+	}
+	fi, err := d.Info()
+	if err == nil && (!fi.IsDir() || (fi.UID != s.uid && fi.UID != 0)) {
+		err = fmt.Errorf("%s is not a directory the agent user owns (owner uid %d)", d.Name(), fi.UID)
+	}
+	if err == nil && fi.UID != s.uid {
+		err = d.Chown(s.uid, s.gid)
+	}
+	if err != nil {
+		d.Close()
+		return nil, err
+	}
+	return d, nil
 }

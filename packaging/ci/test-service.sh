@@ -71,7 +71,7 @@ echo "== paneldns-agent-writeback.service: the sandbox is set up and apply-write
 # A oneshot that succeeds is unloaded at once, so its ExecMain* properties are gone:
 # the start's own result says whether the sandbox was set up (2xx fails the start).
 systemctl start paneldns-agent-writeback.service || fail "paneldns-agent-writeback failed to start: $(journalctl -u paneldns-agent-writeback.service --no-pager -o cat | tail -n 5)"
-wait_log paneldns-agent-writeback.service '^apply-writebacks: 0 edits handled'
+wait_log paneldns-agent-writeback.service '^apply-writebacks: WRITEBACK is off'
 journalctl -u paneldns-agent-writeback.service --no-pager -o cat | tail -n 4
 
 echo "== paneldns-agent-writeback.path and paneldns-agent-accounts.timer start"
@@ -85,24 +85,62 @@ systemctl stop paneldns-agent-writeback.path paneldns-agent-accounts.timer
 auid="$(id -u paneldns-agent)" agid="$(id -g paneldns-agent)"
 as_agent() { setpriv --reuid="$auid" --regid="$agid" --clear-groups -- "$@"; }
 st=/var/lib/paneldns-agent
-
-echo "== the write-back helper takes the agent's spooled edit and leaves the result for the agent (D-36)"
-# An edit as the agent spools it: a regular file it owns in writeback/inbox. WRITEBACK is
-# off, so the helper never makes it, but it must still read it, remove it, and write a
-# result to writeback/outbox that the agent can read and remove.
 inbox="$st/writeback/inbox" outbox="$st/writeback/outbox"
-printf '{"id":7,"nonce":"0123456789abcdef0123456789abcdef","zone":"mapped.example","owner":"alice","action":"create","name":"x","type":"A","new":{"name":"x","type":"A","content":"192.0.2.1","ttl":300},"expires_at":%s}' \
-	"$(( $(date +%s) + 3600 ))" > /tmp/wb-7.json
-chmod 0644 /tmp/wb-7.json
-as_agent sh -c 'umask 077 && mkdir -p "$1" && cp /tmp/wb-7.json "$1/7.json.tmp" && mv "$1/7.json.tmp" "$1/7.json"' sh "$inbox" \
-	|| fail "the agent user could not spool an edit"
-systemctl start paneldns-agent-writeback.service || fail "paneldns-agent-writeback failed: $(journalctl -u paneldns-agent-writeback.service --no-pager -o cat | tail -n 5)"
+# spool ID: an edit as the agent spools it, a regular file it owns in writeback/inbox.
+spool() {
+	printf '{"id":%s,"nonce":"0123456789abcdef0123456789abcdef","zone":"mapped.example","owner":"alice","action":"create","name":"x","type":"A","new":{"name":"x","type":"A","content":"192.0.2.1","ttl":300},"expires_at":%s}' \
+		"$1" "$(( $(date +%s) + 3600 ))" > "/tmp/wb-$1.json"
+	chmod 0644 "/tmp/wb-$1.json"
+	as_agent sh -c 'umask 077 && mkdir -p "$1" && cp "/tmp/wb-$2.json" "$1/$2.json.tmp" && mv "$1/$2.json.tmp" "$1/$2.json"' sh "$inbox" "$1" \
+		|| fail "the agent user could not spool edit $1"
+}
+start_writeback() {
+	systemctl start paneldns-agent-writeback.service || fail "paneldns-agent-writeback failed: $(journalctl -u paneldns-agent-writeback.service --no-pager -o cat | tail -n 5)"
+}
+
+echo "== WRITEBACK off: the helper removes a spooled edit unread and writes no result (D-36, D-42)"
+spool 7
+start_writeback
+wait_log paneldns-agent-writeback.service '^apply-writebacks: WRITEBACK is off .*; 1 spooled edits removed unread'
+[ ! -e "$inbox/7.json" ] || fail "the spooled edit is still in the inbox"
+[ ! -e "$outbox/7.json" ] || fail "a result was written with WRITEBACK off"
+
+echo "== WRITEBACK on: the helper checks the edit again and leaves the result for the agent"
+sed -i 's/^WRITEBACK=[a-z]*/WRITEBACK=yes/' /etc/paneldns-agent.conf
+grep -q '^WRITEBACK=yes' /etc/paneldns-agent.conf || fail "test edit not applied"
+spool 8
+start_writeback
 wait_log paneldns-agent-writeback.service '^apply-writebacks: 1 edits handled'
 journalctl -u paneldns-agent-writeback.service --no-pager -o cat | tail -n 3
-[ ! -e "$inbox/7.json" ] || fail "the spooled edit is still in the inbox"
-[ "$(stat -c %U "$outbox/7.json")" = paneldns-agent ] || fail "result owned by $(stat -c '%U:%G' "$outbox/7.json"), not the agent user"
-as_agent cat "$outbox/7.json" | grep -q '"status":"failed"' || fail "the agent user can't read the result: $(ls -la "$outbox")"
-as_agent rm "$outbox/7.json" || fail "the agent user can't remove the result"
+[ ! -e "$inbox/8.json" ] || fail "the spooled edit is still in the inbox"
+[ "$(stat -c %U "$outbox/8.json")" = paneldns-agent ] || fail "result owned by $(stat -c '%U:%G' "$outbox/8.json"), not the agent user"
+as_agent cat "$outbox/8.json" | grep -q '"status":"failed"' || fail "the agent user can't read the result: $(ls -la "$outbox")"
+as_agent rm "$outbox/8.json" || fail "the agent user can't remove the result"
+
+echo "== the helper never writes through a link the agent user planted (D-42)"
+# Root's file, and the agent's links to it at the result's names.
+printf 'root file\n' > /etc/paneldns-ci-victim
+chmod 0644 /etc/paneldns-ci-victim
+as_agent ln -s /etc/paneldns-ci-victim "$outbox/9.json.tmp" || fail "could not plant the link"
+as_agent ln -s /etc/paneldns-ci-victim "$outbox/9.json" || fail "could not plant the link"
+spool 9
+start_writeback
+wait_log paneldns-agent-writeback.service '^apply-writebacks: 1 edits handled'
+[ "$(cat /etc/paneldns-ci-victim)" = 'root file' ] || fail "root's file was overwritten through the agent's link: $(cat /etc/paneldns-ci-victim)"
+[ "$(stat -c '%U %a' /etc/paneldns-ci-victim)" = 'root 644' ] || fail "root's file changed owner or mode: $(stat -c '%U %a' /etc/paneldns-ci-victim)"
+[ -f "$outbox/9.json" ] && [ ! -L "$outbox/9.json" ] || fail "the result is not a plain file in the outbox"
+as_agent rm "$outbox/9.json"
+
+echo "== the helper never lists or removes through a linked inbox (D-42)"
+mkdir -p /var/lib/paneldns-ci-victim
+printf '{}' > /var/lib/paneldns-ci-victim/settings.json
+as_agent sh -c 'mv "$1" "$1.real" && ln -s /var/lib/paneldns-ci-victim "$1"' sh "$inbox" || fail "could not swap the inbox"
+systemctl start paneldns-agent-writeback.service 2>/dev/null && fail "the helper used a linked inbox"
+[ -e /var/lib/paneldns-ci-victim/settings.json ] || fail "the helper removed a file through the linked inbox"
+as_agent sh -c 'rm "$1" && mv "$1.real" "$1"' sh "$inbox"
+systemctl reset-failed paneldns-agent-writeback.service 2>/dev/null || true
+sed -i 's/^WRITEBACK=[a-z]*/WRITEBACK=no/' /etc/paneldns-agent.conf
+rm -rf /etc/paneldns-ci-victim /var/lib/paneldns-ci-victim
 
 echo "== the accounts helper writes the export, and the agent user can read it but not change it (D-37, D-41)"
 # A cPanel server as export-accounts sees it: the panel's directory and an account file,
@@ -122,6 +160,32 @@ acc="$st/accounts" exp="$st/accounts/account-emails.json"
 ! as_agent sh -c ': >> "$1"' sh "$exp" 2>/dev/null || fail "the agent user can write the export"
 ! as_agent touch "$acc/planted" 2>/dev/null || fail "the agent user can create files in $acc"
 [ ! -e "$st/account-emails.json" ] || fail "an export at the 0.1.9 path"
+
+echo "== an upgrade never follows a link the agent user left at accounts/ (D-41, D-42)"
+# Possible where the agent runs without its unit's read-only bind of accounts/ (a tarball
+# install, or before the directory existed): the agent owns the state directory around it.
+mkdir -p /var/lib/paneldns-ci-victim
+chmod 0700 /var/lib/paneldns-ci-victim
+as_agent sh -c 'mv "$1" "$1.x" && ln -s /var/lib/paneldns-ci-victim "$1"' sh "$acc" || fail "could not swap accounts/"
+rpm -U --replacepkgs "$pkg" || fail "reinstall (postinstall) failed"
+[ "$(stat -c '%a %U %G' /var/lib/paneldns-ci-victim)" = "700 root root" ] || fail "postinstall followed the link: target is now $(stat -c '%a %U %G' /var/lib/paneldns-ci-victim)"
+[ -d "$acc" ] && [ ! -L "$acc" ] || fail "accounts/ is not a real directory after postinstall"
+[ "$(stat -c '%a %U %G' "$acc")" = "750 root paneldns-agent" ] || fail "accounts directory after postinstall: $(stat -c '%a %U %G' "$acc")"
+rm -rf "$acc.x"
+
+echo "== the accounts helper's unit never changes a link's target at accounts/ (D-42)"
+# systemd 239 and 252 follow such a link for StateDirectory=, so the unit doesn't use it.
+as_agent sh -c 'rm -rf "$1.y"; mv "$1" "$1.y" && ln -s /var/lib/paneldns-ci-victim "$1"' sh "$acc" || fail "could not swap accounts/"
+systemctl start paneldns-agent-accounts.service >/dev/null 2>&1 && fail "the accounts helper wrote through a link at accounts/"
+[ "$(stat -c '%a %U %G' /var/lib/paneldns-ci-victim)" = "700 root root" ] || fail "the accounts helper's start changed the link's target: $(stat -c '%a %U %G' /var/lib/paneldns-ci-victim)"
+[ -z "$(ls -A /var/lib/paneldns-ci-victim)" ] || fail "the accounts helper wrote into the link's target: $(ls -A /var/lib/paneldns-ci-victim)"
+systemctl reset-failed paneldns-agent-accounts.service 2>/dev/null || true
+rm -f "$acc"
+mv "$acc.y" "$acc"
+rm -rf /var/lib/paneldns-ci-victim
+# prepare-state replaced accounts/ above, so the export is written again for the probes below.
+systemctl start paneldns-agent-accounts.service || fail "the accounts helper failed after the link tests: $(journalctl -u paneldns-agent-accounts.service --no-pager -o cat | tail -n 5)"
+[ "$(as_agent cat "$exp")" = '{"alice":"alice@example.com"}' ] || fail "no export after the link tests"
 
 # probe UNIT: replace ExecStart with /ci/sandbox-probe.sh and print what it reports.
 probe() {
@@ -186,7 +250,7 @@ want 'user root' "apply-writebacks not running as root"
 # port refuses at once), everything else is denied (D-36).
 want 'tcp 127.0.0.1:9 refused' "loopback not reachable for whmapi1 (IPAddressAllow=localhost not applied)"
 
-rm -f /etc/rndc.key /tmp/wb-7.json
+rm -f /etc/rndc.key /tmp/wb-*.json
 rm -rf /usr/local/cpanel /var/cpanel
 rpm -e paneldns-agent
 echo "OK: services on $(. /etc/os-release && echo "$PRETTY_NAME")"

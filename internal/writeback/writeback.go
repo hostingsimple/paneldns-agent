@@ -66,15 +66,35 @@ func fail(code, format string, a ...any) *Failure {
 var (
 	labelRe = regexp.MustCompile(`^(\*|[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)$`)
 	hostRe  = regexp.MustCompile(`^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*\.?$`)
-	caaRe   = regexp.MustCompile(`^(0|128)\s+(issue|issuewild|iodef)\s+"?([^"\\]{0,255})"?$`)
+	// The value: printable ASCII but `"` and `\`. A negated class would let
+	// a newline through, which whmapi1 would write into the zone file as a
+	// line of its own.
+	caaRe = regexp.MustCompile(`^(0|128) +(issue|issuewild|iodef) +"?([\x20\x21\x23-\x5b\x5d-\x7e]{0,255})"?$`)
+	// nonceRe: PanelDNS sends 32 lower-case hex characters (PROTOCOL 4.10).
+	// The nonce is copied into the result the root helper writes, so it is
+	// held to a plain token.
+	nonceRe = regexp.MustCompile(`^[A-Za-z0-9_-]{16,128}$`)
 )
+
+// ValidNonce reports whether a write-back nonce is a plain token.
+func ValidNonce(n string) bool { return nonceRe.MatchString(n) }
+
+// hasControl reports a control character (C0 or DEL) in s.
+func hasControl(s string) bool {
+	for _, ch := range s {
+		if ch < 0x20 || ch == 0x7f {
+			return true
+		}
+	}
+	return false
+}
 
 // Check validates an edit before anything is read or written.
 func Check(w protocol.Writeback, now time.Time) *Failure {
 	if w.ExpiresAt > 0 && now.Unix() > w.ExpiresAt {
 		return fail(CodeExpired, "the edit expired at %s", time.Unix(w.ExpiresAt, 0).UTC().Format(time.RFC3339))
 	}
-	if w.ID <= 0 || len(w.Nonce) < 16 || w.Zone == "" || w.Owner == "" {
+	if w.ID <= 0 || !ValidNonce(w.Nonce) || w.Zone == "" || w.Owner == "" {
 		return fail(CodeInvalid, "the edit is incomplete")
 	}
 	typ := strings.ToUpper(w.Type)
@@ -138,10 +158,8 @@ func Owner(name, zone string) (string, error) {
 		name = "@"
 	}
 	if name != "@" && !strings.HasSuffix(name, ".") {
-		for _, l := range strings.Split(name, ".") {
-			if !labelRe.MatchString(l) {
-				return "", fmt.Errorf("label %q is not allowed", l)
-			}
+		if err := checkLabels(name); err != nil {
+			return "", err
 		}
 	}
 	o, err := zonefile.CanonicalName(name, apex)
@@ -151,11 +169,34 @@ func Owner(name, zone string) (string, error) {
 	if o != apex && !strings.HasSuffix(o, "."+apex) {
 		return "", fmt.Errorf("%s is outside the zone %s", o, apex)
 	}
+	// An absolute name is held to the same labels as a relative one: the
+	// part before the zone, as the canonical form spells it, so an escape
+	// (\010, \.) or a character whmapi1 would decode (%) never gets
+	// through.
+	if o != apex {
+		if err := checkLabels(strings.TrimSuffix(o, "."+apex)); err != nil {
+			return "", err
+		}
+	}
 	return o, nil
+}
+
+func checkLabels(name string) error {
+	for _, l := range strings.Split(name, ".") {
+		if !labelRe.MatchString(l) {
+			return fmt.Errorf("label %q is not allowed", l)
+		}
+	}
+	return nil
 }
 
 // ValidateRecord checks a record's value the way the panel would need it.
 func ValidateRecord(r *protocol.WritebackRecord, zone string) error {
+	// No field carries a control character into the panel (a newline would
+	// be a new line in the zone file), whatever the type.
+	if hasControl(r.Content) || hasControl(r.Name) {
+		return fmt.Errorf("the record has a control character")
+	}
 	if r.TTL < MinTTL || r.TTL > MaxTTL {
 		return fmt.Errorf("TTL must be %d to %d seconds", MinTTL, MaxTTL)
 	}
@@ -207,11 +248,6 @@ func ValidateRecord(r *protocol.WritebackRecord, zone string) error {
 	case "TXT":
 		if len(r.Content) > MaxTXT {
 			return fmt.Errorf("TXT text is over %d characters", MaxTXT)
-		}
-		for _, ch := range r.Content {
-			if ch < 0x20 || ch == 0x7f {
-				return fmt.Errorf("TXT text has a control character")
-			}
 		}
 	case "CAA":
 		if !caaRe.MatchString(c) {

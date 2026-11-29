@@ -658,3 +658,22 @@ func TestPendingRotation(t *testing.T) {
 		t.Fatalf("Rotate ran %d times after a settled (failed) resolution", n)
 	}
 }
+
+// Review L-8: a server-sent interval or resync past what time.Duration holds
+// in seconds wrapped to a tiny or negative value. It is clamped first.
+func TestOverlayIntervalsClamped(t *testing.T) {
+	e := New(Config{Interval: time.Minute, Resync: 6 * time.Hour}, &fakeSource{zones: map[string]*fakeZone{}, running: source.RunningYes}, &fakeAPI{}, nil, nil, nil)
+	for _, n := range []int{18446744074, 1 << 62, 9223372037} {
+		e.overlay = protocol.Overlay{Interval: n, Resync: n}
+		if got := e.interval(); got != MaxOverlayInterval*time.Second {
+			t.Errorf("interval %d: %v, want %v", n, got, MaxOverlayInterval*time.Second)
+		}
+		if got := e.resync(); got != MaxOverlayResync*time.Second {
+			t.Errorf("resync %d: %v, want %v", n, got, MaxOverlayResync*time.Second)
+		}
+	}
+	e.overlay = protocol.Overlay{Interval: 14, Resync: 59}
+	if e.interval() != time.Minute || e.resync() != 6*time.Hour {
+		t.Errorf("below the minimum: %v %v, want the config's", e.interval(), e.resync())
+	}
+}

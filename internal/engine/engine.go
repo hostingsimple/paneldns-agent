@@ -169,16 +169,26 @@ func (e *Engine) NextAttempt() time.Time { return e.nextAttempt }
 // InventoryDue reports whether a full inventory is pending.
 func (e *Engine) InventoryDue() bool { return e.inventoryDue }
 
+// Bounds on the server's overlay, in seconds. A value is clamped before it
+// is multiplied: time.Duration(n)*time.Second wraps for n past about
+// 9.2e9, so a huge interval would otherwise become a sub-second one.
+const (
+	MinOverlayInterval = 15
+	MaxOverlayInterval = 86400
+	MinOverlayResync   = 60
+	MaxOverlayResync   = 30 * 86400
+)
+
 func (e *Engine) interval() time.Duration {
-	if e.overlay.Interval >= 15 {
-		return time.Duration(e.overlay.Interval) * time.Second
+	if e.overlay.Interval >= MinOverlayInterval {
+		return time.Duration(min(e.overlay.Interval, MaxOverlayInterval)) * time.Second
 	}
 	return e.cfg.Interval
 }
 
 func (e *Engine) resync() time.Duration {
-	if e.overlay.Resync >= 60 {
-		return time.Duration(e.overlay.Resync) * time.Second
+	if e.overlay.Resync >= MinOverlayResync {
+		return time.Duration(min(e.overlay.Resync, MaxOverlayResync)) * time.Second
 	}
 	return e.cfg.Resync
 }

@@ -37,33 +37,50 @@ Unattended-Upgrade::Origins-Pattern { "origin=PanelDNS,label=PanelDNS"; };
 ## RHEL, Rocky Linux, AlmaLinux 8 and 9 (dnf)
 
 From 0.1.9 (the first release whose `.rpm` packages are signed with the RSA key, D-40), the
-same commands work on EL8 and EL9:
+same commands work on EL8 and EL9. The key is kept in a local file, checked, and the `.repo`
+names that file (D-42):
 
 ```sh
-sudo rpm --import https://packages.paneldns.com/gpg-rsa.key
-sudo curl -fsSLo /etc/yum.repos.d/paneldns.repo https://packages.paneldns.com/rpm/paneldns.repo
+sudo curl -fsSLo /etc/pki/rpm-gpg/RPM-GPG-KEY-paneldns https://packages.paneldns.com/gpg-rsa.key
+gpg --show-keys /etc/pki/rpm-gpg/RPM-GPG-KEY-paneldns   # one key, 727B 68E4 EF86 2694 0BD8  FEE1 802A 6630 0367 7AAB
+sudo rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-paneldns
+sudo tee /etc/yum.repos.d/paneldns.repo >/dev/null <<'REPO'
+[paneldns]
+name=PanelDNS agent
+baseurl=https://packages.paneldns.com/rpm/$basearch
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-paneldns
+metadata_expire=1d
+REPO
 sudo dnf install -y paneldns-agent
 ```
 
-The `.repo` file sets `gpgcheck=1`, `repo_gpgcheck=1` and `metadata_expire=1d`, and its `gpgkey=`
-names `gpg-rsa.key` only: EL8's rpm can't import the Ed25519 key, and dnf stops the whole install
-when any key it imports from `gpgkey=` fails. Import `gpg-rsa.key`, not `gpg.key`: on EL8
+`packaging/install.sh` does the same, and refuses a key file that holds anything but the one key
+with that fingerprint. The `.repo` is the same as `https://packages.paneldns.com/rpm/paneldns.repo`
+(which adds only comments); writing it yourself means its `gpgcheck`, `baseurl` and `gpgkey` are
+yours, not whatever the server sends. It sets `gpgcheck=1`, `repo_gpgcheck=1` and
+`metadata_expire=1d`, and its `gpgkey=` names the RSA key only, by path: EL8's rpm can't import the
+Ed25519 key, and dnf stops the whole install when any key it imports from `gpgkey=` fails. A key
+URL in `gpgkey=` would let whoever serves it add a key later (dnf imports `gpgkey=` keys by itself
+with `-y` and `dnf-automatic`). Import `gpg-rsa.key`, not `gpg.key`: on EL8
 `rpm --import .../gpg.key` fails ("key 1 import failed"), so a command chained after it with
 `&&` never runs. With `dnf-automatic` (`upgrade_type = default`) updates arrive automatically.
 
+**A server that added the repository before 0.1.11** has `gpgkey=https://packages.paneldns.com/...`
+in `/etc/yum.repos.d/paneldns.repo`. It keeps working; to have the key pinned locally, run the
+first four commands above once (the `tee` replaces the file).
+
 Versions before 0.1.9 are signed with the Ed25519 key only: EL9 installs one with
-`sudo rpm --import https://packages.paneldns.com/gpg.key` in place of the first line, and EL8
-can't install them from the repository. Don't work around this with `gpgcheck=0`.
+`sudo rpm --import https://packages.paneldns.com/gpg.key` in place of the `rpm --import` line, and
+EL8 can't install them from the repository. Don't work around this with `gpgcheck=0`.
 
 **A server that added the repository before D-40** (EL9; its `/etc/yum.repos.d/paneldns.repo`
 names `gpg.key`) keeps verifying the metadata, which still carries an Ed25519 signature, but dnf
 refuses the first RSA-signed update ("The GPG keys listed for the "PanelDNS agent" repository
-are already installed but they are not correct for this package"). Once, on each such server:
-
-```sh
-sudo rpm --import https://packages.paneldns.com/gpg-rsa.key
-sudo curl -fsSLo /etc/yum.repos.d/paneldns.repo https://packages.paneldns.com/rpm/paneldns.repo
-```
+are already installed but they are not correct for this package"). Run the first four commands
+above once on each such server.
 
 Versions published before D-40 stay signed with the Ed25519 key, so `dnf downgrade` to one of
 them needs `gpg.key` imported as well on EL9, and isn't possible on EL8.
@@ -225,8 +242,8 @@ mode right before each run. Check that it worked with
 `ACCOUNT_EMAILS=yes` never sent anything. The 0.1.10 package removes a file left at that path (by
 `export-accounts` run by hand as root); the agent no longer reads it, and the timer writes the new
 one within the hour. Nothing else to do. On a tarball install, make the directory yourself
-(`sudo install -d -m 0750 -o root -g paneldns-agent /var/lib/paneldns-agent/accounts`, or let the
-helper's unit make it on its first run) and remove the old file.
+(`sudo paneldns-agent prepare-state`, which also replaces anything else at that name; the helper's
+unit no longer makes it, D-42) and remove the old file.
 
 **Portal edits** (cPanel, and PowerDNS servers such as CyberPanel): a client's edit in the
 PanelDNS portal is made in the panel by this agent, then synced as usual. Only A, AAAA, CNAME, MX,
@@ -241,6 +258,14 @@ sudo systemctl restart paneldns-agent
 On a PowerDNS server the agent makes the edit itself through the local API; the path unit isn't
 needed. Each edit is logged (`journalctl -u paneldns-agent`, and `-u paneldns-agent-writeback` on
 cPanel). To stop: set the line back to `no`, disable the units, restart the agent.
+
+## Withdrawn versions
+
+0.1.9 and 0.1.10 are withdrawn: they are no longer in the APT and YUM repositories (D-43).
+Upgrade to 0.1.11 or later (`sudo apt update && sudo apt install paneldns-agent`, or
+`sudo dnf upgrade paneldns-agent`). A server still on one of them keeps running it until
+upgraded; `apt` and `dnf` offer 0.1.11 as the update. Their GitHub releases stay, marked
+withdrawn.
 
 ## Other systems
 

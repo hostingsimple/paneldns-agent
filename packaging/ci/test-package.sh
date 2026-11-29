@@ -123,6 +123,22 @@ grep -q '^INTERVAL=120 ' /etc/paneldns-agent.conf || fail "upgrade replaced the 
 [ ! -e /var/lib/paneldns-agent/account-emails.json ] || fail "0.1.9 account export left at the old path"
 [ "$(stat -c '%a %U %G' /var/lib/paneldns-agent/accounts)" = "750 root paneldns-agent" ] 	|| fail "accounts dir not put right on upgrade: $(stat -c '%a %U %G' /var/lib/paneldns-agent/accounts)"
 
+echo "== a reinstall never follows a link left at accounts/ (D-42)"
+# The agent user owns the state directory, so it could leave a link there. dpkg keeps a link
+# where the package has a directory; postinstall must not follow it.
+st=/var/lib/paneldns-agent
+mkdir -p /var/lib/paneldns-ci-victim
+chmod 0700 /var/lib/paneldns-ci-victim
+mv "$st/accounts" "$st/accounts.x"
+ln -s /var/lib/paneldns-ci-victim "$st/accounts"
+chown -h paneldns-agent:paneldns-agent "$st/accounts"
+reinstall
+[ "$(stat -c '%a %U %G' /var/lib/paneldns-ci-victim)" = "700 root root" ] \
+	|| fail "the reinstall followed the link at accounts/: its target is now $(stat -c '%a %U %G' /var/lib/paneldns-ci-victim)"
+[ -d "$st/accounts" ] && [ ! -L "$st/accounts" ] || fail "accounts/ is not a real directory after the reinstall"
+[ "$(stat -c '%a %U %G' "$st/accounts")" = "750 root paneldns-agent" ] || fail "accounts dir after the reinstall: $(stat -c '%a %U %G' "$st/accounts")"
+rm -rf "$st/accounts.x" /var/lib/paneldns-ci-victim
+
 echo "== remove deletes the drop-ins enrol wrote (ACL watcher and agent)"
 mkdir -p /etc/systemd/system/paneldns-agent-acl.path.d /etc/systemd/system/paneldns-agent-acl.service.d /etc/systemd/system/paneldns-agent.service.d
 echo "[Path]" > /etc/systemd/system/paneldns-agent-acl.path.d/watch.conf

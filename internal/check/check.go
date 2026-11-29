@@ -160,7 +160,12 @@ type Env struct {
 	Guard  *netguard.Guard
 	Zone   string // --zone
 	Sample int    // zones read and parsed (default 5)
-	Now    func() time.Time
+	// Requested is a check PanelDNS asked for (D-35): the report goes to
+	// PanelDNS without the admin choosing to send it, so it names nothing
+	// the agent doesn't otherwise send (zones only in other views are a
+	// count).
+	Requested bool
+	Now       func() time.Time
 }
 
 // Run performs the checks.
@@ -281,7 +286,9 @@ func checkBackend(ctx context.Context, r *Result, env Env, cfg config.Config) *s
 		}
 	}
 	r.add("zones", OK, "%d zones to sync, %d excluded locally, %d system zones skipped, %d non-primary zones skipped", len(synced), excluded, system, listing.Skipped)
-	if len(listing.Other) > 0 {
+	if len(listing.Other) > 0 && env.Requested {
+		r.add("zones", Info, "%d zones only in other views (not synced)", len(listing.Other))
+	} else if len(listing.Other) > 0 {
 		var names []string
 		for n, views := range listing.Other {
 			names = append(names, fmt.Sprintf("%s (in view %s, not synced)", n, strings.Join(views, ", ")))

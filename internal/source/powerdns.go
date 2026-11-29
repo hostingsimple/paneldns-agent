@@ -238,7 +238,7 @@ func (p *PowerDNS) Read(ctx context.Context, ref ZoneRef) ([]zonefile.RR, error)
 		}
 		text = []byte(wrapped.Zone)
 	}
-	return zonefile.Parse(text, zonefile.Options{Origin: ref.Name, File: ref.Name + " (PowerDNS export)"})
+	return zonefile.Parse(text, zonefile.Options{Origin: ref.Name, File: ref.Name + " (PowerDNS export)", MaxRecords: zonefile.DefaultMaxRecords})
 }
 
 // readAXFR reads ref by AXFR from the local PowerDNS through dig (D-33).
@@ -288,7 +288,7 @@ func (p *PowerDNS) readAXFR(ctx context.Context, ref ZoneRef) ([]zonefile.RR, er
 	if bytes.Contains(stdout, []byte("; Transfer failed")) || bytes.Contains(stdout, []byte("; communications error")) {
 		return nil, fmt.Errorf("AXFR of %s from %s refused or failed (PowerDNS allow-axfr-ips must include %s)", ref.Name, addr, addr)
 	}
-	rrs, err := zonefile.Parse(stdout, zonefile.Options{Origin: ref.Name, File: ref.Name + " (AXFR from " + addr + ")"})
+	rrs, err := zonefile.Parse(stdout, zonefile.Options{Origin: ref.Name, File: ref.Name + " (AXFR from " + addr + ")", MaxRecords: zonefile.DefaultMaxRecords})
 	if err != nil {
 		return nil, err
 	}

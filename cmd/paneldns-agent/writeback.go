@@ -267,7 +267,27 @@ func cmdApplyWritebacks(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "paneldns-agent apply-writebacks:", err)
 		return 1
 	}
-	ws, paths, err := writeback.Inbox(*stateDir, uid, fileUIDFunc)
+	// D-42: the spool is the agent user's; it is opened by descriptor and
+	// nothing in it is followed or trusted by name.
+	spool, err := writeback.OpenSpool(*stateDir, uid, gid)
+	if err != nil {
+		fmt.Fprintln(stderr, "paneldns-agent apply-writebacks:", err)
+		return 1
+	}
+	defer spool.Close()
+	if !cfg.Writeback {
+		// Off: nothing the agent wrote is read or answered, only removed
+		// (so the path unit doesn't fire again). The agent spools only with
+		// WRITEBACK=yes; PanelDNS lets such an edit expire.
+		d, err := spool.Discard()
+		if err != nil {
+			fmt.Fprintln(stderr, "paneldns-agent apply-writebacks:", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "apply-writebacks: WRITEBACK is off in %s; %d spooled edits removed unread\n", *configPath, d)
+		return 0
+	}
+	edits, err := spool.Edits()
 	if err != nil {
 		fmt.Fprintln(stderr, "paneldns-agent apply-writebacks:", err)
 		return 1
@@ -285,20 +305,23 @@ func cmdApplyWritebacks(args []string, stdout, stderr io.Writer) int {
 	ctx := context.Background()
 	owners := writebackOwners(newOwners(cfg))
 	n := 0
-	for i, w := range ws {
+	for _, e := range edits {
+		w := e.Writeback
 		// At most once: the spooled edit is removed before it is made, so a
 		// crash part-way can never make it twice.
-		if err := os.Remove(paths[i]); err != nil {
+		if err := spool.Take(e); err != nil {
 			fmt.Fprintln(stderr, "paneldns-agent apply-writebacks: edit", w.ID, ":", err)
 			continue
 		}
-		res := protocol.WritebackResult{ID: w.ID, Nonce: w.Nonce, Status: protocol.WritebackFailed,
-			Code: writeback.CodeUnsupported, Message: "WRITEBACK is off in /etc/paneldns-agent.conf on this server"}
-		if cfg.Writeback {
-			res = writeback.ApplyOne(ctx, w, owners, zoneReader(src), applier, time.Now())
+		if !writeback.ValidNonce(w.Nonce) {
+			// Nothing to answer with: the agent checks the nonce before it
+			// spools, so this file was not the agent's checked edit.
+			fmt.Fprintln(stderr, "paneldns-agent apply-writebacks: edit", w.ID, ": no valid nonce; removed")
+			continue
 		}
+		res := writeback.ApplyOne(ctx, w, owners, zoneReader(src), applier, time.Now())
 		writeback.Audit(log, res, &w)
-		if err := writeback.WriteResult(*stateDir, res, uid, gid); err != nil {
+		if err := spool.WriteResult(res); err != nil {
 			fmt.Fprintln(stderr, "paneldns-agent apply-writebacks: result of edit", w.ID, ":", err)
 		}
 		n++

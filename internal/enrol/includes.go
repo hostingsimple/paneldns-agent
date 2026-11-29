@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/hostingsimple/paneldns-agent/internal/safefs"
 	"github.com/hostingsimple/paneldns-agent/internal/zonefile"
 )
 
@@ -82,7 +83,7 @@ func zoneIncludes(zoneFile, directory, chroot string, allowed []string) (files, 
 			seen[target] = true
 			b, err := readRooted(target)
 			if err != nil {
-				if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+				if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) || errors.Is(err, safefs.ErrNotRegular) {
 					warnings = append(warnings, fmt.Sprintf("%s: %v (the zone will fail to read until this is fixed)", where, err))
 					continue
 				}

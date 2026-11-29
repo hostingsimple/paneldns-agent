@@ -33,12 +33,13 @@ CapabilityBoundingSet=CAP_DAC_READ_SEARCH
 AmbientCapabilities=
 NoNewPrivileges=yes
 UMask=0077
-# Made (or put right) by systemd before each start: root:paneldns-agent 0750.
-# The package makes it too, so the agent can read an export from the start.
-StateDirectory=paneldns-agent/accounts
-StateDirectoryMode=0750
+# The directory is root:paneldns-agent 0750, made by the package
+# (paneldns-agent prepare-state). Not StateDirectory=: the agent user owns the
+# directory around it, and systemd 239 and 252 both follow a link left at the
+# name when they set its mode and owner (D-42). "-": a missing directory
+# leaves the helper a read-only filesystem, and export-accounts says so.
 ProtectSystem=strict
-ReadWritePaths=/var/lib/paneldns-agent/accounts
+ReadWritePaths=-/var/lib/paneldns-agent/accounts
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

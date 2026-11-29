@@ -23,6 +23,7 @@ Usage:
   paneldns-agent update-units [--config FILE] (root) rewrite this server's unit drop-ins
   paneldns-agent apply-writebacks [--config FILE] (root) make spooled portal edits (cPanel; WRITEBACK=yes)
   paneldns-agent export-accounts  [--config FILE] (root) read panel accounts' emails (ACCOUNT_EMAILS=yes)
+  paneldns-agent prepare-state    (root; the package runs it) make the accounts helper's directory
   paneldns-agent version
 
 --code - reads the enrolment code from standard input
@@ -65,6 +66,8 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		return cmdApplyWritebacks(args[1:], stdout, stderr)
 	case "export-accounts":
 		return cmdExportAccounts(args[1:], stdout, stderr)
+	case "prepare-state":
+		return cmdPrepareState(args[1:], stdout, stderr)
 	case "version", "--version", "-v":
 		fmt.Fprintln(stdout, version.Version)
 		return 0

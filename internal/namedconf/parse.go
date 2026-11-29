@@ -82,7 +82,9 @@ type Loader struct {
 	// read, so it would see the secret (docs/DECISIONS.md D-22).
 	InlineKeys []KeyRef
 
-	main string
+	main  string
+	files int   // files read in this Load
+	bytes int64 // bytes read in this Load
 }
 
 // KeyRef locates a key statement.
@@ -130,6 +132,13 @@ func OnlyKeys(stmts []*Stmt) bool {
 // MaxFileSize caps any one config file.
 const MaxFileSize = 32 << 20
 
+// Limits on one Load through includes (review L-10): the same file may be
+// included many times, so depth and loop detection alone don't bound it.
+const (
+	MaxFiles      = 1000
+	MaxTotalBytes = 64 << 20
+)
+
 // Load parses the file at hostPath (a path on the host, outside any
 // chroot) and returns its statements with includes expanded in place. An
 // include that can't be read is recorded in l.Includes and skipped; the
@@ -142,6 +151,7 @@ func (l *Loader) Load(hostPath string) ([]*Stmt, error) {
 	if err != nil {
 		return nil, err
 	}
+	l.files, l.bytes = 1, int64(len(b))
 	l.main = hostPath
 	return l.parseFile(b, hostPath, path.Dir(hostPath), 0, map[string]bool{hostPath: true})
 }
@@ -207,6 +217,11 @@ func (l *Loader) expandIncludes(stmts []*Stmt, baseDir string, depth int, seen m
 					inc.Denied = errors.Is(err, fs.ErrPermission)
 					l.Includes = append(l.Includes, inc)
 					continue
+				}
+				l.files++
+				l.bytes += int64(len(b))
+				if l.files > MaxFiles || l.bytes > MaxTotalBytes {
+					return nil, fmt.Errorf("%s:%d: more than %d files or %d bytes through includes", s.File, s.Line, MaxFiles, MaxTotalBytes)
 				}
 				inc.Readable = true
 				l.Includes = append(l.Includes, inc)
