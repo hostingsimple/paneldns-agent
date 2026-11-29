@@ -141,6 +141,11 @@ func buildCheckEnv(configPath, stateDir string) check.Env {
 			return strings.TrimSpace(string(b)), err
 		}
 		env.WatchDropIn, env.ReadFile = aclPathDropIn, os.ReadFile
+		env.SystemdVersion = func() (string, error) {
+			b, err := runSystemctl("--version")
+			return strings.TrimSpace(string(b)), err
+		}
+		env.CgroupUnified = cgroupUnified
 	}
 	cfg, err := config.Load(configPath)
 	if err != nil {
