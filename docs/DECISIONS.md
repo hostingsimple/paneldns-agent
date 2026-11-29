@@ -884,3 +884,148 @@ denied IP-literal target behind an allowed proxy is refused, an allowed proxy is
 the client without the guarded transport, makes those tests fail. `internal/integration` (CI, a
 real PowerDNS on `127.0.0.1:8081`): the PowerDNS reader is refused with no allowance and lists
 zones with the address allowed.
+
+## D-40 A second, RSA key signs the rpms and the YUM metadata (7.10, 7.12, decision 36)
+
+Numbered D-40: D-36 and D-37 are on PR #18, and D-39 is taken by `feat/dial-guard`.
+
+**Question** (owner, 2026-11-29). EL8's rpm 4.14.3 can't import the Ed25519 release key ("key 1
+import failed") and reads an EdDSA package signature as "Header DSA signature: BAD" (D-38), so
+`dnf install` from the repository fails on RHEL, Rocky Linux and AlmaLinux 8. How do the rpms get
+a signature EL8 can check, while the `.deb` packages and the APT metadata stay on the Ed25519 key?
+
+**Why a separate key.** An RSA subkey on the Ed25519 key is not enough: rpm 4.14 rejects the
+whole certificate because its primary is Ed25519 (D-38), so `check-keys.sh` requires every key
+and subkey in `gpg-rsa.key` to be RSA (3072 bits or more). An rpm carries one OpenPGP header
+signature, so a package can't carry both keys' signatures; rpm 4.16 (EL9) verifies RSA as well as
+EdDSA ("Add support for DSA2 (gcrypt) and EdDSA", rpm.org/wiki/Releases/4.16.0), so RSA alone
+serves both.
+
+**The key** (owner, 2026-11-29): RSA 4096, fingerprint `727B68E4EF8626940BD8FEE1802A663003677AAB`,
+"PanelDNS Packages RSA (rpm signing) <packages@paneldns.com>", created 2026-11-29, expires
+2029-11-28. It signs with its primary and has no subkey, so the release secret
+`PACKAGES_RPM_RSA_KEY` holds the primary secret key (passphrase `PACKAGES_RPM_RSA_PASSPHRASE`),
+unlike the Ed25519 key, whose primary stays offline and whose secret holds only the signing
+subkey; `import-keys.sh` enforces the offline primary for the Ed25519 key only. The public half is
+`packaging/gpg-rsa.key`, pinned as `RPM_RSA_FINGERPRINT` in `release.yml` and in
+`packaging/install.sh`, and published at `https://packages.paneldns.com/gpg-rsa.key` next to
+`gpg.key`.
+
+**Expiry.** Both primaries expire three years after creation (Ed25519 2029-11-19, RSA
+2029-11-28); the Ed25519 signing subkey expires 2027-11-20 and is renewed yearly, with the deploy
+key (D-27). Extend the RSA key (`gpg --quick-set-expire`) or replace it before 2029-11-28, then
+republish `gpg-rsa.key` and update the pins in `release.yml` and `install.sh` (a replacement
+needs the same migration step as below). `check-keys.sh` stops the release 30 days before any key
+or subkey in either public key file expires, so a lapse can't go unnoticed.
+
+| Signed | Key |
+|---|---|
+| `.deb` packages (unsigned as before: APT checks them through the signed metadata), APT `InRelease` and `Release.gpg`, `SHA256SUMS.asc` | Ed25519 only |
+| `.rpm` packages | RSA only |
+| YUM `repomd.xml.asc` | RSA and Ed25519: one armored detached signature with two signature packets, RSA first |
+
+**Which key signs `repomd.xml`: both.** dnf checks `repomd.xml.asc` against a keyring librepo
+builds from the repository's `gpgkey=` URLs (dnf.conf(5): `gpgkey` lists "URLs of a GPG key files
+that can be used for signing metadata and packages of this repository"; `repo_gpgcheck`, "Whether
+to perform GPG signature check on this repository's metadata"). librepo walks every signature in
+the file and accepts the metadata on the first valid one; a signature by a key that isn't in the
+keyring is skipped, not fatal (`lr_gpg_check_signature_fd`, librepo 1.14.2 `librepo/gpg.c`: a
+loop over the signatures, valid on `GPGME_SIGSUM_VALID`, `GPGME_SIGSUM_GREEN` or a zero summary
+with `GPG_ERR_NO_ERROR`, "Bad GPG signature" only when none is). EL9 ships librepo 1.19.0; CI
+shows it behaving the same way with either key alone. So:
+
+- the new `paneldns.repo` names only `gpg-rsa.key`, and its keyring verifies the RSA signature on
+  EL8 and EL9;
+- a `.repo` written before D-40 names only `gpg.key`, and its keyring verifies the Ed25519
+  signature, so those servers' metadata check keeps working. GnuPG 2.2 on EL8 reads the Ed25519
+  key, and CI proves that `repo_gpgcheck` passes with it there too.
+
+RSA alone would serve every new install, but would break the metadata check of every server set
+up before D-40 on its next refresh; with both, those servers need only the RSA key in the rpm
+database. `publish.sh` checks each signature in a keyring holding only its key (`VALIDSIG` of that
+primary), in release and in resign mode.
+
+**`gpgkey=`: the RSA key only.** When a package's key isn't in the rpm database, dnf imports
+every key from every `gpgkey=` URL and raises on the first import that fails instead of moving on
+(`Base._get_key_for_package`, dnf 4.7.0 `dnf/base.py`: each key not yet installed goes to
+`pgpImportPubkey`, and a non-zero result raises "Key import failed"). EL8's rpm fails the Ed25519
+import, so a `gpgkey=` line that also names `gpg.key` stops the install on EL8 even after the RSA
+key imported. CI shows exactly that on AlmaLinux 8 and Rocky Linux 8 ("Key import failed", with
+the RSA key listed first), and that the same line works on EL9. A per-release `.repo` (one for
+EL8, one for EL9) isn't needed: the RSA key alone works on both.
+
+**The install command** (EL8 and EL9, from the first release signed this way):
+
+```sh
+sudo rpm --import https://packages.paneldns.com/gpg-rsa.key && \
+sudo curl -fsSLo /etc/yum.repos.d/paneldns.repo https://packages.paneldns.com/rpm/paneldns.repo && \
+sudo dnf install -y paneldns-agent
+```
+
+`rpm --import .../gpg.key` must not be the first link: on EL8 it fails, and `&&` stops the
+chain. The `rpm --import` is optional (with `-y`, dnf imports `gpgkey=` itself; also proven in
+CI), but it keeps the key import explicit, as before.
+
+**Servers set up before D-40** (EL9 with the old `.repo`): the metadata still verifies through
+the Ed25519 signature, but dnf refuses the first RSA-signed package ("The GPG keys listed for the
+"PanelDNS agent" repository are already installed but they are not correct for this package")
+until `rpm --import https://packages.paneldns.com/gpg-rsa.key`; CI proves that this one command is
+enough, and INSTALL.md also says to fetch the new `.repo`. Putting both keys into `gpg.key` would
+have made the switch silent for them, but would also have put the RSA key into every APT keyring
+that trusts `gpg.key`, so APT would accept metadata signed by either key; not done. The rpms
+already in the repository stay Ed25519-signed (re-signing would change published bytes and their
+attestations); until pruning (5 versions) removes them, a downgrade to one needs `gpg.key` in the
+rpm database on EL9 and isn't possible on EL8.
+
+**Passphrases.** Signing `repomd.xml` with both keys in one gpg call needs both passphrases at
+once, which `--passphrase-file` can't supply. `import-keys.sh` therefore hands each passphrase to
+gpg-agent with `gpg-preset-passphrase --preset <keygrip>` on standard input, after writing
+`allow-preset-passphrase` to the keyring's `gpg-agent.conf` (GnuPG manual,
+"gpg-preset-passphrase": it seeds "the internal cache of a running gpg-agent", needs the agent
+started with `--allow-preset-passphrase`, and the entries last until the agent is restarted or
+reloaded, bounded by `max-cache-ttl`, 2 hours by default). No passphrase file exists any more.
+Every signing call runs with `--pinentry-mode loopback` and no passphrase, so an uncached key
+fails instead of prompting, and each key is probed right after import ("passphrase does not
+unlock its signing key"). The job's last step stops the agent, which drops the passphrases, and
+deletes the keyring.
+
+**Release workflow.** `sign-and-publish` runs `check-keys.sh` (both public keys real and pinned,
+only RSA in `gpg-rsa.key`, one key per file, nothing expiring within 30 days), `import-keys.sh`
+(secrets `PACKAGES_SIGNING_KEY`, `PACKAGES_SIGNING_PASSPHRASE`, `PACKAGES_RPM_RSA_KEY`,
+`PACKAGES_RPM_RSA_PASSPHRASE`), `sign-rpms.sh` (rpmsign with the RSA key, `rpmkeys --checksig`
+against `gpg-rsa.key`, and a check that each header signature is `RSA/...`), and `publish.sh`,
+which signs the YUM metadata through `yum-metadata.sh` and copies `gpg-rsa.key` to the repository
+root. Resign mode runs the same `import-keys.sh` and `publish.sh`, so the fortnightly re-sign
+renews both signatures on `repomd.xml`. A resign dispatch runs the workflow of the latest release
+tag, so re-signs change with the first release made from this.
+
+**CI** (`ci.yml`, job `signed-repo`, no secrets). It generates throw-away keys shaped like the real
+ones (an Ed25519 certify-only primary with a signing subkey, exported without the primary; an RSA
+4096 sign+certify primary; an attacker RSA key). It checks that the real `packaging/gpg-rsa.key`
+and `install.sh` match `release.yml`'s pins (or, should the file become a placeholder again, that
+`check-keys.sh` refuses it), and that `check-keys.sh` and `import-keys.sh` refuse a wrong
+fingerprint, a placeholder, an Ed25519 key as `gpg-rsa.key`, two keys in one file, an online
+Ed25519 primary, empty secrets, a wrong passphrase and a secret for another key. It runs
+`sign-rpms.sh` and `publish.sh` in release and then resign mode, checks the signature packets
+(`repomd.xml.asc`: RSA then EdDSA; `Release.gpg`: EdDSA only), builds tampered trees, serves them
+over HTTP on the runner and, in AlmaLinux 8 and 9 and Rocky Linux 8 and 9 containers (the packages
+job's digests), runs `packaging/ci/test-yum-repo.sh` with the published `paneldns.repo`, only its
+host swapped:
+
+- the install command above installs the package, and `rpm -q` shows the RSA key's signature;
+- without the `rpm --import`, dnf imports `gpg-rsa.key` from `gpgkey=` and installs;
+- refused, with nothing installed and no user created: `repomd.xml` changed after signing, and
+  `repomd.xml.asc` made by the attacker key ("repomd.xml GPG signature verification error: Bad GPG
+  signature"); an unsigned rpm ("is not signed"); an rpm signed by the attacker key ("not correct
+  for this package"); an rpm with one byte of its signed header changed ("GPG check FAILED");
+- evidence: `rpm --import gpg.key` fails on EL8 ("key 1 import failed") and works on EL9;
+  `gpgkey=` naming both keys fails on EL8 ("Key import failed") and works on EL9; with a pre-D-40
+  `.repo`, `repo_gpgcheck` passes on EL8 and EL9, the RSA-signed package is refused, and it
+  installs after `rpm --import gpg-rsa.key`.
+
+Versions in the containers (first green run, 2026-11-29): EL8 rpm 4.14.3, dnf 4.7.0, librepo
+1.14.2, gnupg2 2.2.20; EL9 rpm 4.16.1.3, dnf 4.14.0, librepo 1.19.0, gnupg2 2.3.3. The packages
+carry an `RSA/SHA512` header signature.
+
+**Not exercised:** the real keys (only the protected job can use them), aarch64 clients, and RHEL
+itself (Rocky Linux and AlmaLinux stand in, with the same rpm, dnf, librepo and GnuPG builds).
