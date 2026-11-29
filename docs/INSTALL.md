@@ -9,7 +9,7 @@ Two signing keys (docs/DECISIONS.md D-40):
 | Key | Signs | Fingerprint |
 |---|---|---|
 | `gpg.key` (Ed25519) | `.deb` packages, the APT metadata, `SHA256SUMS`, and the YUM metadata | `AAE3 B3B1 258C AAB0 ED1A  E1C3 697D 46A6 32CB 9283` |
-| `gpg-rsa.key` (RSA 4096) | `.rpm` packages and the YUM metadata, from the next release | `727B 68E4 EF86 2694 0BD8  FEE1 802A 6630 0367 7AAB` |
+| `gpg-rsa.key` (RSA 4096) | `.rpm` packages and the YUM metadata, from 0.1.9 | `727B 68E4 EF86 2694 0BD8  FEE1 802A 6630 0367 7AAB` |
 
 The `.rpm` packages are signed with an RSA key because RHEL 8's rpm can't read Ed25519 keys or
 signatures. Check a key before trusting it:
@@ -36,7 +36,7 @@ Unattended-Upgrade::Origins-Pattern { "origin=PanelDNS,label=PanelDNS"; };
 
 ## RHEL, Rocky Linux, AlmaLinux 8 and 9 (dnf)
 
-From the next release (the first whose `.rpm` packages are signed with the RSA key, D-40), the
+From 0.1.9 (the first release whose `.rpm` packages are signed with the RSA key, D-40), the
 same commands work on EL8 and EL9:
 
 ```sh
@@ -51,9 +51,9 @@ when any key it imports from `gpgkey=` fails. Import `gpg-rsa.key`, not `gpg.key
 `rpm --import .../gpg.key` fails ("key 1 import failed"), so a command chained after it with
 `&&` never runs. With `dnf-automatic` (`upgrade_type = default`) updates arrive automatically.
 
-Until that release is out, the published packages are signed with the Ed25519 key only: EL9
-installs with `sudo rpm --import https://packages.paneldns.com/gpg.key` in place of the first
-line, and EL8 can't install from the repository. Don't work around this with `gpgcheck=0`.
+Versions before 0.1.9 are signed with the Ed25519 key only: EL9 installs one with
+`sudo rpm --import https://packages.paneldns.com/gpg.key` in place of the first line, and EL8
+can't install them from the repository. Don't work around this with `gpgcheck=0`.
 
 **A server that added the repository before D-40** (EL9; its `/etc/yum.repos.d/paneldns.repo`
 names `gpg.key`) keeps verifying the metadata, which still carries an Ed25519 signature, but dnf
@@ -71,7 +71,7 @@ them needs `gpg.key` imported as well on EL9, and isn't possible on EL8.
 ### RHEL, Rocky Linux, AlmaLinux 8
 
 The package installs and runs on EL8 (systemd 239, D-38), and installs from the repository from
-the next release (above). One thing to change on the server:
+0.1.9 (above). One thing to change on the server:
 
 - **The network deny list needs cgroup v2.** RHEL 8 boots with cgroup v1, where systemd silently
   skips the unit's `IPAddressDeny=`. The agent refuses those addresses itself (loopback and rndc,

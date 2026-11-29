@@ -6,6 +6,8 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-11-29
+
 Support on more RHEL-family releases checked: Rocky Linux 8 and 9, AlmaLinux 8 and 9, CentOS 7
 (D-38). RHEL 8, Rocky Linux 8 and AlmaLinux 8 install from the repository from this release
 (D-40).
