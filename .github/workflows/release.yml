@@ -154,8 +154,9 @@ jobs:
         env:
           AGENT: agent
         run: sh agent/packaging/repo/check-keys.sh
-      # Primaries offline; the passphrases go to gpg-agent, never to a file.
-      - name: import the signing subkeys into a throw-away keyring
+      # Ed25519: primary offline, signing subkey only. RSA: signs with its primary (D-40).
+      # The passphrases go to gpg-agent, never to a file.
+      - name: import the signing keys into a throw-away keyring
         env:
           GNUPGHOME: ${{ runner.temp }}/gnupg
           PACKAGES_SIGNING_KEY: ${{ secrets.PACKAGES_SIGNING_KEY }}
