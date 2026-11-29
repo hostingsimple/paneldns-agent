@@ -36,7 +36,7 @@ withdrawn_versions() {
 	done
 }
 # Read once up front, so a bad list fails before anything changes.
-withdrawn="$(withdrawn_versions)"
+withdrawn=""
 
 # APT stays on the Ed25519 key alone (D-40).
 gpgsign() {

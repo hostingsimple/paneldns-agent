@@ -20,7 +20,7 @@ install -d -m 0700 -o paneldns-agent -g paneldns-agent /var/lib/paneldns-agent
 # agent user only reads it. The agent user owns the directory around it, so
 # the binary makes it (D-42): a link left at the name is removed, never
 # followed, as `install -d` would.
-/usr/bin/paneldns-agent prepare-state >/dev/null
+install -d -m 0750 -o root -g paneldns-agent /var/lib/paneldns-agent/accounts
 # 0.1.9 meant the export to go in the state directory itself, where the
 # helper could not write it; the agent no longer reads it there. A copy left
 # by a run by hand is removed; the helper writes the new one within the hour.
