@@ -27,7 +27,7 @@ agent automatically, add to `/etc/apt/apt.conf.d/51paneldns`:
 Unattended-Upgrade::Origins-Pattern { "origin=PanelDNS,label=PanelDNS"; };
 ```
 
-## RHEL, Rocky, Alma (dnf)
+## RHEL, Rocky, Alma 9 (dnf)
 
 ```sh
 sudo rpm --import https://packages.paneldns.com/gpg.key
@@ -37,6 +37,35 @@ sudo dnf install -y paneldns-agent
 
 The `.repo` file sets `gpgcheck=1`, `repo_gpgcheck=1` and `metadata_expire=1d`. With
 `dnf-automatic` (`upgrade_type = default`) updates arrive automatically.
+
+### RHEL, Rocky, Alma 8
+
+The package installs and runs on EL8 (systemd 239), but two things stand in the way
+(docs/DECISIONS.md D-38):
+
+- **The repository doesn't work there yet.** EL8's rpm (4.14) can't read the Ed25519 signing key:
+  `rpm --import` fails with "key 1 import failed", and `dnf install` then refuses the signed
+  packages. Don't work around this with `gpgcheck=0`. EL8 is installable from the repository once
+  the packages are also signed with a key EL8's rpm can read.
+- **The network deny list needs cgroup v2.** RHEL 8 boots with cgroup v1, where systemd silently
+  skips the unit's `IPAddressDeny=`, so the agent could reach loopback (rndc), link-local (cloud
+  metadata) and private addresses. `paneldns-agent --check` warns about this. Switch to cgroup v2
+  and reboot:
+
+  ```sh
+  sudo grubby --update-kernel=ALL --args=systemd.unified_cgroup_hierarchy=1
+  ```
+
+systemd 239 also ignores `ProtectHostname=`, `ProtectKernelLogs=`, `ProtectClock=`,
+`ProtectProc=` and `ProcSubset=`, which have no EL8 equivalent; the empty capability set and the
+system call filter still apply.
+
+### RHEL and CentOS 7: not supported
+
+The rpm requires systemd 239 or later and refuses to install on EL7 (systemd 219): that systemd
+ignores most of the unit's sandbox, including `ProtectSystem=strict` and the network deny list,
+which has no equivalent there, and the agent can't start under its system call filter. EL7's rpm
+and GnuPG can't read the signing key either.
 
 ## Enrol
 

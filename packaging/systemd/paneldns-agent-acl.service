@@ -57,6 +57,12 @@ PrivateDevices=yes
 # reach systemd or D-Bus either, so it can't change any unit.
 PrivateNetwork=yes
 IPAddressDeny=any
+# "none" needs systemd 249; 239 (RHEL 8) ignores it and would leave AF_UNIX,
+# and so systemd's root-only private socket, open to this root service.
+# The first line is an allow-list 239 understands (AF_INET in a private
+# network namespace with nothing but loopback); "none" then empties it on
+# 249 and later. docs/DECISIONS.md D-38.
+RestrictAddressFamilies=AF_INET
 RestrictAddressFamilies=none
 
 RestrictSUIDSGID=yes

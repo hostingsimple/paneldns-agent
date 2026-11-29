@@ -136,9 +136,16 @@ jobs:
       contents: read
     env:
       # Pinned by the digest of each multi-arch index (registry-1.docker.io).
+      # Rocky Linux: the Docker Official Image (rockylinux:N), not
+      # rockylinux/rockylinux, whose 8 tag was last rebuilt in June 2024.
+      # CentOS 7 (end of life 2024-06-30) only proves that the rpm refuses it (D-38).
       DEBIAN_IMAGE: debian:13@sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6
       UBUNTU_IMAGE: ubuntu:24.04@sha256:9c7f200c07e3d4a03e7249d2c16bf66a51120fb876aa2242cf31451412543289
       ALMA_IMAGE: almalinux:9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047
+      ALMA8_IMAGE: almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
+      ROCKY8_IMAGE: rockylinux:8@sha256:bb506c7fb739275cb4af329f8ff21c558af43b4398bf1bb3d93ae417dac92732
+      ROCKY9_IMAGE: rockylinux:9@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4
+      CENTOS7_IMAGE: centos:7@sha256:be65f488b7764ad3638f236b7b515b3678369a5124c47b8d32916d6487418ea4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -170,13 +177,37 @@ jobs:
             built="$(find dist -path "*linux_${arch}*" -name paneldns-agent -type f | head -n 1)"
             cmp "$RUNNER_TEMP/plain.$arch" "$built"
           done
-      - name: install, upgrade and remove on Debian, Ubuntu and AlmaLinux
+      - name: install, upgrade and remove on Debian, Ubuntu, AlmaLinux 8 and 9, Rocky Linux 8 and 9
         run: |
           set -eu
           run() { docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/ci:/ci:ro" "$1" sh /ci/test-package.sh "$2" /dist; }
           run "$DEBIAN_IMAGE" deb
           run "$UBUNTU_IMAGE" deb
+          run "$ALMA8_IMAGE" rpm
           run "$ALMA_IMAGE" rpm
+          run "$ROCKY8_IMAGE" rpm
+          run "$ROCKY9_IMAGE" rpm
+      - name: the rpm refuses CentOS 7 (systemd 219)
+        run: docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/ci:/ci:ro" "$CENTOS7_IMAGE" sh /ci/test-package.sh rpm-refused /dist
+      - name: the services start under systemd on AlmaLinux 8 and 9, Rocky Linux 8 and 9
+        run: |
+          set -eu
+          # systemd as PID 1 needs a privileged container. CentOS 7's systemd 219
+          # can't run on the runner's cgroup v2 kernel, so EL7 is not exercised here.
+          for v in ALMA8 ALMA ROCKY8 ROCKY9; do
+            eval img=\$${v}_IMAGE
+            c="ci-systemd-$(echo "$v" | tr 'A-Z' 'a-z')"
+            echo "::group::$v"
+            printf 'FROM %s\nRUN dnf install -y -q systemd acl util-linux && dnf clean all\nCMD ["/usr/sbin/init"]\n' "$img" > "$RUNNER_TEMP/Dockerfile.$c"
+            docker build -q -t "$c" -f "$RUNNER_TEMP/Dockerfile.$c" "$RUNNER_TEMP" >/dev/null
+            docker run -d --name "$c" --privileged --cgroupns=private --tmpfs /run --tmpfs /tmp \
+              -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/ci:/ci:ro" "$c" >/dev/null
+            rc=0
+            docker exec "$c" sh /ci/test-service.sh /dist || rc=$?
+            docker stop "$c" >/dev/null
+            echo "::endgroup::"
+            [ "$rc" = 0 ] || { echo "test-service.sh failed on $v"; exit "$rc"; }
+          done
       - name: the installed systemd unit verifies
         run: |
           set -eu

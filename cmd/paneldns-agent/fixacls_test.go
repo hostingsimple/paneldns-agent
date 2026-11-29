@@ -160,20 +160,24 @@ func unitSettings(t *testing.T, name string) map[string][]string {
 func TestACLUnitHardening(t *testing.T) {
 	svc := unitSettings(t, enrol.ACLServiceUnit)
 	want := map[string]string{
-		"Type":                    "oneshot",
-		"ExecStart":               "/usr/bin/paneldns-agent fix-acls --settle 3s --no-units",
-		"User":                    "root",
-		"CapabilityBoundingSet":   "CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID",
-		"AmbientCapabilities":     "",
-		"NoNewPrivileges":         "yes",
-		"ProtectSystem":           "strict",
-		"ProtectHome":             "yes",
-		"PrivateTmp":              "yes",
-		"PrivateDevices":          "yes",
-		"PrivateNetwork":          "yes",
-		"IPAddressDeny":           "any",
-		"RestrictAddressFamilies": "none",
-		"StartLimitIntervalSec":   "0",
+		"Type":                  "oneshot",
+		"ExecStart":             "/usr/bin/paneldns-agent fix-acls --settle 3s --no-units",
+		"User":                  "root",
+		"CapabilityBoundingSet": "CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID",
+		"AmbientCapabilities":   "",
+		"NoNewPrivileges":       "yes",
+		"ProtectSystem":         "strict",
+		"ProtectHome":           "yes",
+		"PrivateTmp":            "yes",
+		"PrivateDevices":        "yes",
+		"PrivateNetwork":        "yes",
+		"IPAddressDeny":         "any",
+		"StartLimitIntervalSec": "0",
+	}
+	// "none" (systemd 249) after an allow-list systemd 239 understands, so
+	// RHEL 8 doesn't leave AF_UNIX open to this root service (D-38).
+	if !reflect.DeepEqual(svc["RestrictAddressFamilies"], []string{"AF_INET", "none"}) {
+		t.Errorf("%s: RestrictAddressFamilies=%q, want AF_INET then none", enrol.ACLServiceUnit, svc["RestrictAddressFamilies"])
 	}
 	for k, v := range want {
 		if len(svc[k]) != 1 || svc[k][0] != v {

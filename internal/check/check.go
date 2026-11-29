@@ -149,9 +149,14 @@ type Env struct {
 	// `update-units` would write for these zone paths (resolvers or zone
 	// locations changed since enrol); nil skips the check.
 	UnitDropIns func(zonePaths []string) []string
-	Zone        string // --zone
-	Sample      int    // zones read and parsed (default 5)
-	Now         func() time.Time
+	// SystemdVersion returns `systemctl --version`; CgroupUnified reports
+	// whether systemd's unified (v2) cgroup hierarchy is mounted, which its
+	// IP firewall (IPAddressDeny=) needs. nil skips the check (D-38).
+	SystemdVersion func() (string, error)
+	CgroupUnified  func() (bool, error)
+	Zone           string // --zone
+	Sample         int    // zones read and parsed (default 5)
+	Now            func() time.Time
 }
 
 // Run performs the checks.
@@ -176,6 +181,7 @@ func Run(ctx context.Context, env Env) *Result {
 	listing := checkBackend(ctx, r, env, cfg)
 	checkACLWatcher(r, env, listing)
 	checkUnitDropIns(r, env, cfg, listing)
+	checkSandbox(r, env)
 	checkOwners(r, env, listing)
 	checkLastRun(r, env)
 	checkServer(ctx, r, env, cfg, listing)
