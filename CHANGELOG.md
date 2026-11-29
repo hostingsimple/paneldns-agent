@@ -9,6 +9,20 @@ All notable changes to this project are listed here. The format follows
 Support on more RHEL-family releases checked: Rocky Linux 8 and 9, AlmaLinux 8 and 9, CentOS 7
 (D-38).
 
+### Added
+
+- **The agent refuses denied addresses itself (D-39).** Every connection it makes (the PanelDNS
+  API, enrolment, the PowerDNS API, its DNS lookups, anything on Go's default HTTP client) goes
+  through one `net.Dialer` `Control` hook that checks the resolved address at connect time against
+  the unit's deny list: loopback, link-local, multicast, RFC 1918, RFC 6598 and IPv6 unique local,
+  plus `0.0.0.0/8`, `::`, all of `fe80::/10`, and IPv4-mapped, IPv4-compatible and NAT64 forms. It
+  allows back exactly the unit's `IPAddressAllow=`, read from the unit and its drop-ins as systemd
+  reads them. So on RHEL 8 with cgroup v1, where systemd ignores `IPAddressDeny=`, the agent still
+  can't reach rndc, cloud metadata or the LAN, and a PanelDNS name that rebinds to such an address
+  is refused. With `HTTPS_PROXY` the proxy's address is checked; the PowerDNS API never uses a
+  proxy. The AXFR fallback's `dig` target is checked before `dig` runs. `--check` reports the
+  guard and what it allows, next to the cgroup v1 warning, and the service logs it at start.
+
 ### Fixed
 
 - **The rpm requires `acl`.** 0.1.6 made `acl` a dependency (D-32), but only the `.deb` got it: the

@@ -59,8 +59,39 @@ func checkSandbox(r *Result, env Env) {
 	case err != nil:
 		r.add("service", Info, "systemd %d; cgroup hierarchy unknown (%v), so IPAddressDeny= may not apply", v, err)
 	case !unified:
-		r.add("service", Warn, "systemd %d with cgroup v1 only (the RHEL 8 default): systemd can't attach its IP firewall, so the unit's IPAddressDeny= is ignored and the agent can reach loopback (rndc), link-local (cloud metadata) and private addresses. To enforce it, boot with cgroup v2: grubby --update-kernel=ALL --args=systemd.unified_cgroup_hierarchy=1, then reboot", v)
+		r.add("service", Warn, "systemd %d with cgroup v1 only (the RHEL 8 default): systemd can't attach its IP firewall, so the unit's IPAddressDeny= is ignored and nothing outside the agent stops it reaching loopback (rndc), link-local (cloud metadata) and private addresses; the agent's own address guard still refuses them (below, D-39). To enforce it in the kernel too, boot with cgroup v2: grubby --update-kernel=ALL --args=systemd.unified_cgroup_hierarchy=1, then reboot", v)
 	default:
 		r.add("service", OK, "systemd %d, cgroup v2: the unit's IP address filter applies", v)
+	}
+}
+
+// checkGuard reports the in-process address guard (D-39): the agent itself
+// refuses connections to the unit's denied ranges except what the unit's
+// IPAddressAllow= allows, so the rule holds where systemd's firewall
+// doesn't apply.
+func checkGuard(r *Result, env Env) {
+	g := env.Guard
+	if g == nil {
+		return
+	}
+	var allowed []string
+	all := false
+	for _, p := range g.Allowed() {
+		allowed = append(allowed, p.String())
+		if p.Bits() == 0 {
+			all = true
+		}
+	}
+	const refuses = "address guard active in the agent (D-39): its connections to loopback, link-local, multicast, private and shared addresses are refused"
+	switch {
+	case all:
+		r.add("service", Warn, "%s, but IPAddressAllow= allows every address (%s, in %s), so nothing is refused", refuses, strings.Join(allowed, " "), strings.Join(g.From, ", "))
+	case len(allowed) == 0:
+		r.add("service", OK, "%s; the unit allows none of them back", refuses)
+	default:
+		r.add("service", OK, "%s except %s (IPAddressAllow= in %s)", refuses, strings.Join(allowed, " "), strings.Join(g.From, ", "))
+	}
+	for _, w := range g.Warnings {
+		r.add("service", Warn, "address guard: %s", w)
 	}
 }

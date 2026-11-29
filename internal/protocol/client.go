@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hostingsimple/paneldns-agent/internal/netguard"
 	"github.com/hostingsimple/paneldns-agent/internal/version"
 )
 
@@ -48,11 +49,15 @@ type Client struct {
 }
 
 // NewHTTPClient returns the HTTP client the agent uses: system roots, TLS
-// 1.2 or later, certificate verification always on, no redirects.
-func NewHTTPClient() *http.Client {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
+// 1.2 or later, certificate verification always on, no redirects, and every
+// connection checked by the address guard (internal/netguard, D-39).
+// HTTPS_PROXY and NO_PROXY are honoured; with a proxy the guard checks the
+// connection to the proxy (D-39).
+func NewHTTPClient() *http.Client { return newHTTPClient(http.ProxyFromEnvironment) }
+
+func newHTTPClient(proxy func(*http.Request) (*url.URL, error)) *http.Client {
+	tr := netguard.Transport(proxy)
 	tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-	tr.Proxy = http.ProxyFromEnvironment
 	return &http.Client{
 		Transport: tr,
 		Timeout:   2 * time.Minute,

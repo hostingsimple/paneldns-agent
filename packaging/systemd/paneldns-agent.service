@@ -72,7 +72,10 @@ SystemCallErrorNumber=EPERM
 # such as 169.254.169.254), multicast, or private and shared address ranges
 # (the LAN, RFC 1918, RFC 6598, IPv6 ULA). The drop-in allows back exactly
 # the addresses in those ranges this server needs: the PowerDNS API (always
-# loopback), its resolvers, and PanelDNS if its name resolves there.
+# loopback), its resolvers, and PanelDNS if its name resolves there. The agent
+# reads this list and the drop-ins' IPAddressAllow= at start and enforces the
+# same rule on its own connections, also where systemd can't attach its IP
+# firewall (cgroup v1; docs/DECISIONS.md D-38, D-39).
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 IPAddressDeny=localhost link-local multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7
 

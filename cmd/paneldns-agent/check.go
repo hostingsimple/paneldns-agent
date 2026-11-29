@@ -17,6 +17,7 @@ import (
 	"github.com/hostingsimple/paneldns-agent/internal/config"
 	"github.com/hostingsimple/paneldns-agent/internal/enrol"
 	"github.com/hostingsimple/paneldns-agent/internal/host"
+	"github.com/hostingsimple/paneldns-agent/internal/netguard"
 	"github.com/hostingsimple/paneldns-agent/internal/owners"
 	"github.com/hostingsimple/paneldns-agent/internal/protocol"
 	"github.com/hostingsimple/paneldns-agent/internal/state"
@@ -133,7 +134,7 @@ func buildCheckEnv(configPath, stateDir string) check.Env {
 	env := check.Env{
 		ConfigPath: configPath, StateDir: stateDir,
 		Stat: statFile, OpenCheck: check.DefaultOpenCheck, Lookup: check.DefaultLookup,
-		Hostname: host.Hostname(),
+		Hostname: host.Hostname(), Guard: netguard.Current(),
 	}
 	if unitsSupported {
 		env.Systemctl = func(args ...string) (string, error) {

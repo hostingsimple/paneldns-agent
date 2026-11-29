@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hostingsimple/paneldns-agent/internal/netguard"
 	"github.com/hostingsimple/paneldns-agent/internal/syspath"
 	"github.com/hostingsimple/paneldns-agent/internal/zonefile"
 )
@@ -62,7 +64,10 @@ func (p *PowerDNS) client() *http.Client {
 		return p.Client
 	}
 	return &http.Client{
-		Timeout: 30 * time.Second,
+		// The address guard checks the connection (D-39); never a proxy:
+		// the API key must not leave the host.
+		Transport: netguard.Transport(nil),
+		Timeout:   30 * time.Second,
 		// Never follow a redirect: Go would send X-API-Key (a read-write
 		// key) along to wherever it points.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -254,6 +259,15 @@ func (p *PowerDNS) readAXFR(ctx context.Context, ref ZoneRef) ([]zonefile.RR, er
 	addr := p.AXFRAddr
 	if addr == "" {
 		addr = "127.0.0.1"
+	}
+	// dig is a child process, outside the address guard; its server is an
+	// IP literal, so it is checked here before dig starts (D-39).
+	ip, err := netip.ParseAddr(addr)
+	if err != nil {
+		return nil, fmt.Errorf("AXFR address %q is not an IP address", addr)
+	}
+	if err := netguard.Current().CheckAddr("tcp", netip.AddrPortFrom(ip, 53)); err != nil {
+		return nil, fmt.Errorf("AXFR: %w", err)
 	}
 	argv := []string{bin, "+nocmd", "+nocomments", "+nostats", "+noquestion", "+time=10", "+tries=1", "@" + addr, strings.TrimSuffix(ref.Name, ".") + ".", "AXFR"}
 	ctx, cancel := context.WithTimeout(ctx, AXFRTimeout)
