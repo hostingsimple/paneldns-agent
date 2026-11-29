@@ -78,7 +78,7 @@ echo "== the agent's sandbox"
 # A key the unit must make inaccessible (InaccessiblePaths=-/etc/rndc.key).
 echo 'key "rndc-key" { secret "x"; };' > /etc/rndc.key
 chmod 0644 /etc/rndc.key
-systemctl reset-failed paneldns-agent.service
+systemctl reset-failed paneldns-agent.service 2>/dev/null || true
 probe paneldns-agent.service
 want 'user paneldns-agent' "not running as paneldns-agent"
 want 'NoNewPrivs 1' "NoNewPrivileges not applied"
@@ -94,7 +94,7 @@ want 'tcp 127.0.0.1:9 blocked' "loopback reachable (IPAddressDeny= not applied)"
 # varies, so only loopback (refused at once when not filtered) is a reliable test.
 
 echo "== the ACL watcher's sandbox"
-systemctl reset-failed paneldns-agent-acl.service
+systemctl reset-failed paneldns-agent-acl.service 2>/dev/null || true
 probe paneldns-agent-acl.service
 want 'user root' "fix-acls not running as root"
 want 'CapBnd 000000000000001c' "capability bounding set is not CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID"
