@@ -10,10 +10,12 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"syscall"
 
 	"github.com/hostingsimple/paneldns-agent/internal/enrol"
+	"github.com/hostingsimple/paneldns-agent/internal/safefs"
 	"github.com/hostingsimple/paneldns-agent/internal/state"
 )
 
@@ -43,7 +45,40 @@ func agentCommand(name string, args ...string) (*exec.Cmd, error) {
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C"}
 	cmd.Dir = "/"
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid), Groups: []uint32{}}}
+	detach(cmd)
 	return cmd, nil
+}
+
+// detach keeps a child that runs as another user away from the caller's
+// terminal: a session of its own, so the terminal is not its controlling
+// terminal (TIOCSTI, which pushes input into a terminal's queue, needs
+// that), and no standard stream that is the terminal itself. A process of
+// the agent's uid could otherwise be taken over by the agent user and type
+// commands into the root shell that ran it. Its output still reaches the
+// caller, through pipes that exec copies.
+func detach(cmd *exec.Cmd) {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.Setsid = true
+	cmd.SysProcAttr.Setctty = false
+	cmd.Stdin = nil // /dev/null
+}
+
+// copied hides an *os.File behind a plain io.Writer, so exec hands the
+// child a pipe and copies from it instead of passing the file's descriptor.
+type copied struct{ w io.Writer }
+
+func (c copied) Write(p []byte) (int, error) { return c.w.Write(p) }
+
+func pipeTo(w io.Writer) io.Writer {
+	if w == nil {
+		return nil
+	}
+	if _, ok := w.(*os.File); ok {
+		return copied{w}
+	}
+	return w
 }
 
 // runAsAgent runs a command as the agent user, so --check sees exactly
@@ -63,8 +98,14 @@ func execAsAgent(stdout, stderr io.Writer, name string, args ...string) (int, er
 	if err != nil {
 		return 0, err
 	}
-	cmd.Stdout, cmd.Stderr = stdout, stderr
-	err = cmd.Run()
+	return runDetached(cmd, stdout, stderr)
+}
+
+// runDetached runs a command detach prepared, its output copied to stdout
+// and stderr, and returns its exit status.
+func runDetached(cmd *exec.Cmd, stdout, stderr io.Writer) (int, error) {
+	cmd.Stdout, cmd.Stderr = pipeTo(stdout), pipeTo(stderr)
+	err := cmd.Run()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		return exit.ExitCode(), nil
@@ -94,27 +135,24 @@ func repairCheckState(dir string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	di, err := os.Lstat(dir)
-	if err != nil || !di.IsDir() {
+	if runtime.GOOS != "linux" {
 		return nil
 	}
-	if st, ok := di.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != uid {
+	// D-42: the directory and each file are checked and changed on their
+	// own descriptors, never by name, since the agent user can rename
+	// entries here.
+	d, err := safefs.OpenDir(dir)
+	if err != nil {
 		return nil
 	}
-	for _, n := range []string{state.SequenceFile, state.LockFile} {
-		p := filepath.Join(dir, n)
-		fi, err := os.Lstat(p)
-		if err != nil || !fi.Mode().IsRegular() {
-			continue
-		}
-		st, ok := fi.Sys().(*syscall.Stat_t)
-		if !ok || st.Uid != 0 || st.Nlink != 1 {
-			continue
-		}
-		if err := os.Lchown(p, uid, gid); err != nil {
-			return fmt.Errorf("%s: %w", p, err)
-		}
-		fmt.Fprintf(out, "gave %s back to %s (an earlier --check run as root left it owned by root)\n", p, enrol.User)
+	defer d.Close()
+	if di, err := d.Info(); err != nil || !di.IsDir() || di.UID != uid {
+		return nil
 	}
-	return nil
+	changed, err := safefs.ChownFiles(d, []string{state.SequenceFile, state.LockFile}, uid, gid,
+		func(fi safefs.Info) bool { return fi.UID == 0 })
+	for _, n := range changed {
+		fmt.Fprintf(out, "gave %s back to %s (an earlier --check run as root left it owned by root)\n", filepath.Join(dir, n), enrol.User)
+	}
+	return err
 }

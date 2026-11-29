@@ -133,3 +133,22 @@ func TestFixACLsRaceSwapped(t *testing.T) {
 		})
 	}
 }
+
+// Review I-6: a sticky directory others can write is shared too: the
+// sticky bit keeps them from removing root's entries, not from adding one.
+func TestSharedDirSticky(t *testing.T) {
+	for _, tt := range []struct {
+		uid    uint32
+		mode   uint32
+		shared bool
+	}{
+		{0, syscall.S_IFDIR | 0o755, false},
+		{0, syscall.S_IFDIR | syscall.S_ISVTX | 0o1777, true},
+		{0, syscall.S_IFDIR | 0o775, true},
+		{25, syscall.S_IFDIR | 0o750, true},
+	} {
+		if got := sharedDir(&syscall.Stat_t{Uid: tt.uid, Mode: tt.mode}); got != tt.shared {
+			t.Errorf("uid %d mode %o: shared %v, want %v", tt.uid, tt.mode, got, tt.shared)
+		}
+	}
+}

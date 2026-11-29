@@ -8,6 +8,11 @@
 #   unsigned-rpm/     the rpms' signatures removed, metadata rebuilt and signed properly
 #   attacker-rpm/     the rpms signed by a key no client trusts, metadata signed properly
 #   tampered-rpm/     one byte of the signed rpm header changed, metadata signed properly
+#   attacker-host/    a host that serves its own key as gpg-rsa.key and signs the rpms and
+#                     the metadata with it (D-42: what a .repo whose gpgkey= is a URL trusts)
+#   two-keys/         gpg-rsa.key holding the real key and a second one (install.sh refuses)
+#   install-test.sh   packaging/install.sh with the throw-away fingerprints pinned and its
+#                     base URL taken from INSTALL_TEST_BASE (HTTP, for the test server)
 #
 #   yum-variants.sh REPO WWW ATTACKER_FPR
 #
@@ -58,6 +63,24 @@ for f in $(rpms tampered-rpm); do
 	! cmp -s "$f" "$www/good/rpm/${f#"$www"/tampered-rpm/rpm/}" || { echo "$f not changed" >&2; exit 1; }
 done
 resign_metadata tampered-rpm
+
+variant attacker-host
+# shellcheck disable=SC2046
+rpmsign --delsign $(rpms attacker-host) >/dev/null
+# shellcheck disable=SC2046
+rpmsign --define "_gpg_name $attacker" --define "_gpg_path $GNUPGHOME"  --define "_gpg_sign_cmd_extra_args --batch --pinentry-mode loopback"  --addsign $(rpms attacker-host) >/dev/null
+for d in "$www/attacker-host"/rpm/x86_64 "$www/attacker-host"/rpm/aarch64; do
+	rm -rf "$d/repodata"
+	createrepo_c --quiet --general-compress-type=gz "$d"
+	gpg --batch --yes --pinentry-mode loopback --local-user "$attacker"  --armor --detach-sign --output "$d/repodata/repomd.xml.asc" "$d/repodata/repomd.xml"
+done
+gpg --batch --armor --export "$attacker" > "$www/attacker-host/gpg-rsa.key"
+
+variant two-keys
+gpg --batch --armor --export "$attacker" >> "$www/two-keys/gpg-rsa.key"
+
+sed -e "s|^FINGERPRINT=.*|FINGERPRINT=$SIGN_FPR|" -e "s|^RPM_RSA_FINGERPRINT=.*|RPM_RSA_FINGERPRINT=$RPM_FPR|"  -e 's|^BASE=.*|BASE="$INSTALL_TEST_BASE"|' -e "s|--proto '=https' --tlsv1.2 ||"  "$AGENT/packaging/install.sh" > "$www/install-test.sh"
+grep -qx "RPM_RSA_FINGERPRINT=$RPM_FPR" "$www/install-test.sh" && grep -qx 'BASE="$INSTALL_TEST_BASE"' "$www/install-test.sh"  && ! grep -q -- "--proto" "$www/install-test.sh" || { echo "install-test.sh: an edit did not apply" >&2; exit 1; }
 
 echo "trees under $www:"
 ls "$www"

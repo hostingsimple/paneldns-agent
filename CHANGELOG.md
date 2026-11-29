@@ -6,6 +6,44 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+0.1.9 and 0.1.10 are withdrawn; upgrade to 0.1.11. Security hardening of the root helpers and of
+the values passed to the panel; upgrading is recommended for every server.
+
+### Security
+
+- **Root helpers handle the agent's state directory by descriptor (D-42).** The write-back helper,
+  enrol, `--check` run as root and the package's postinstall open the state directory and its
+  subdirectories once, without following links, check owner and type on the descriptor, and do
+  every read, write, chown, rename and removal relative to it. The new `paneldns-agent
+  prepare-state` makes `accounts/` for the package.
+- **The write-back helper does nothing with the spool while `WRITEBACK=no`**: spooled edits are
+  removed unread and no result is written.
+- **Write-back values are checked more strictly**: no control characters in any field, a CAA
+  value of printable ASCII, absolute record names held to the same label rules, a nonce that is a
+  plain token, and `%` and `+` passed to `whmapi1` so that its decoding gives back exactly the
+  checked value.
+- **`--check` run as root** starts its agent-user child in a session of its own, with pipes for
+  its output instead of the terminal.
+- **Files root reads at enrolment and in `fix-acls`**, and the agent's BIND zone reader, refuse
+  anything but a regular file without blocking; a `$INCLUDE` name with a backslash is refused.
+- **RHEL family: the repository key is pinned locally.** `install.sh` writes
+  `/etc/yum.repos.d/paneldns.repo` itself, keeps the verified RSA key in
+  `/etc/pki/rpm-gpg/RPM-GPG-KEY-paneldns`, and `gpgkey=` (also in the published `paneldns.repo`)
+  names that file. `install.sh` refuses a key file that holds more than the pinned key. Servers
+  set up earlier: see docs/INSTALL.md (four commands, once).
+- **Limits**: the server's interval and resync settings are clamped; named.conf and zone
+  `$INCLUDE` expansion have total file, byte and record limits; contact emails are printable
+  ASCII; a self-check PanelDNS requests reports other-view zones as a count; the `--no-acl`
+  commands are shell-quoted.
+- **Release workflow**: signing checks that the tag is on main in both modes, and that a resign
+  runs on the latest release.
+
+### Changed
+
+- **Withdrawn versions (D-43).** `packaging/repo/withdrawn` lists versions removed from the APT and
+  YUM repositories on every publish and re-sign, and never published again. 0.1.9 and 0.1.10 are
+  on it; their GitHub releases stay.
+
 ## [0.1.10] - 2026-11-29
 
 The account-emails export works (it failed in 0.1.9). Otherwise the same as 0.1.9.

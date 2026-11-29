@@ -119,6 +119,7 @@ func requestedCheck(log *slog.Logger, configPath, stateDir string) func(ctx cont
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
 		env := buildCheckEnv(configPath, stateDir)
+		env.Requested = true
 		res := check.Run(ctx, env)
 		if err := uploadCheck(ctx, env, res, protocol.CheckTriggerRequested); err != nil {
 			log.Warn("requested self-check: upload failed", "err", err)

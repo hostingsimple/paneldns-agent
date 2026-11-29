@@ -45,8 +45,28 @@ type whmResult struct {
 	} `json:"data"`
 }
 
+// whmEscape makes a value survive whmapi1's own decoding of its key=value
+// arguments, which URI-decodes them (a "+" in an unencoded value arrives as
+// a space): "%" and "+" are percent-encoded, and nothing else is, so the
+// decoded value is exactly the checked one. Without this, "%0A", "%22" or
+// "%5C" in a value would reach cPanel as a newline, a quote or a backslash
+// after every check here had passed.
+var whmEscape = strings.NewReplacer("%", "%25", "+", "%2B")
+
+// whmArg is key=value with the value escaped for whmapi1.
+func whmArg(kv string) string {
+	k, v, ok := strings.Cut(kv, "=")
+	if !ok {
+		return kv
+	}
+	return k + "=" + whmEscape.Replace(v)
+}
+
 func (c CPanel) call(ctx context.Context, fn string, args ...string) (*whmResult, error) {
-	argv := append([]string{WHMAPI1, "--output=json", fn}, args...)
+	argv := []string{WHMAPI1, "--output=json", fn}
+	for _, a := range args {
+		argv = append(argv, whmArg(a))
+	}
 	out, err := c.Run(ctx, argv)
 	if err != nil && len(out) == 0 {
 		return nil, fmt.Errorf("whmapi1 %s: %w", fn, err)

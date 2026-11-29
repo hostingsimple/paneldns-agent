@@ -1176,3 +1176,132 @@ the paths, the modes under `UMask=0077`, the refusals (a directory the agent use
 link, a directory writable by others), that a link at the temporary name is replaced and never
 written through, and that the units,
 `.goreleaser.yaml` and postinstall name the same directory.
+
+## D-42 Root never trusts a path in the agent's state directory (D-30, D-36, D-37, D-41)
+
+**Question** (security review, 2026-11-30). Several root code paths worked by name inside
+`/var/lib/paneldns-agent`, which the agent user owns: the write-back helper's spool
+(`writeback/inbox/`, `writeback/outbox/`), enrol's chown of the files it wrote and the lock it
+takes for `sequence.json`, `--check`'s repair of files an old root run left, and postinstall's
+`install -d .../accounts`. The agent user can rename, replace and link entries in a directory it
+owns, so a name checked once may resolve to something else when root uses it, or through a
+symbolic link to anywhere. The design's boundary (D-30, D-36) is that the agent stays
+unprivileged; that holds only if root's I/O there can't be steered by the agent user. This
+replaces D-41's view that the write-back spool needed nothing more.
+
+**Decision.** Root opens and changes nothing in the agent's state directory by path:
+
+- `internal/safefs` opens a directory once, without following a link at its last component
+  (`O_DIRECTORY|O_NOFOLLOW`), checks its type and owner on the descriptor (`fstat`), and does
+  every later operation relative to that descriptor: list, open for reading
+  (`O_NOFOLLOW|O_NONBLOCK`, then `fstat`: regular, the expected owner, one link, size), create
+  (`O_CREAT|O_EXCL|O_NOFOLLOW`), `fchown` and `fchmod` on the open file, `renameat`, `unlinkat`. A
+  link at a name is refused, or removed as the link itself; never followed. The directories
+  above the state directory are root's and are followed as usual.
+- **The write-back helper** (`apply-writebacks`, D-36) opens the state directory, `writeback/`
+  and `inbox/` that way and requires each to be a directory the agent user owns. It reads only
+  entries that are regular files the agent user owns, with one link and at most 64 KB, and
+  removes anything else as an entry. The outbox is opened (or made, and given to the agent user)
+  the same way; a result is written as a new file, chowned on its descriptor and renamed into
+  place. A result's nonce must be a plain token (16 to 128 of `[A-Za-z0-9_-]`; PanelDNS sends
+  32 hex characters), checked on the agent and again in the helper.
+- **With `WRITEBACK=no` the helper acts on nothing the agent wrote.** It removes the spooled
+  entries unread (so the path unit doesn't fire again) and writes no result. The agent spools only
+  with `WRITEBACK=yes`, so this happens only when the switch was turned off with edits queued;
+  PanelDNS lets those edits expire. The path unit is enabled by the admin together with
+  `WRITEBACK=yes` (INSTALL.md); enrol doesn't enable it.
+- **Enrol** gives the state directory and the files it wrote to the agent user through
+  `safefs.ChownFiles`: each file is opened without following, checked to be regular with one
+  link, and chowned on its descriptor, so a hard link renamed into place after the check isn't
+  what gets chowned. `--check` as root repairs `sequence.json` and `.lock` the same way. The
+  sequence lock is opened `O_NOFOLLOW|O_NONBLOCK` and must be a regular file.
+- **The package** makes `accounts/` with `paneldns-agent prepare-state` (root, from
+  postinstall) instead of `install -d`, which follows a link: a link or a file at the name is
+  removed, the directory made, and its owner and mode set on its descriptor.
+- **Files root reads before deciding to trust them** (enrol's and `fix-acls`' plan: named.conf,
+  its includes, zone files and their `$INCLUDE`s) are opened without blocking and must be
+  regular files of at most 32 MB, so a FIFO, or a link to a device, at a name can't hang enrol,
+  the ACL watcher or a package upgrade. Links there are still followed: the panel's own files may
+  be links, and root only reads them.
+- **The agent's own readers** (BIND zone files and `$INCLUDE`s) open without blocking and refuse
+  anything but a regular file. A `$INCLUDE` name with a backslash is refused, because named's
+  lexer reads escapes in it that the allow-list check would not.
+- **Children run as the agent user from a root shell** (`--check` as root, D-34; enrol's
+  self-check) get a session of their own and pipes, never the caller's terminal: a process of the
+  agent's uid can be taken over by the agent user, and with the root shell's terminal as its
+  controlling terminal it could push input into it.
+- **RHEL-family repository key** (D-40). `install.sh` writes the `.repo` itself and keeps the
+  verified RSA key in `/etc/pki/rpm-gpg/RPM-GPG-KEY-paneldns`; `gpgkey=` names that file, in
+  `install.sh` and in the published `paneldns.repo`. dnf imports the keys `gpgkey=` names on its
+  own (with `-y` and `dnf-automatic`), so a URL there would trust whatever key that server sends
+  later. `install.sh` requires the downloaded key file to hold exactly one key, the pinned one,
+  and exports that key alone from a keyring of its own. Servers set up before keep their `.repo`
+  until the admin replaces it (INSTALL.md).
+
+**Values handed to whmapi1** (D-36). Every field of an edit is refused when it holds a control
+character, the CAA value is printable ASCII without `"` or `\`, and an absolute record name's
+labels are checked like a relative one's. `whmapi1` URI-decodes its `key=value` arguments (an
+unencoded `+` arrives as a space), so `%` and `+` in a value are passed percent-encoded and the
+value cPanel decodes is exactly the checked one. To confirm on the lab DNSOnly box: a TXT record
+with `%22`, `+` and `%` in it round-trips through `addzonerecord` and `dumpzone` unchanged.
+
+**Smaller limits from the same review.** The server's `interval` and `resync` overlays are
+clamped (15 s to 1 day, 60 s to 30 days) before they become durations, which wrapped for huge
+values. One named.conf load reads at most 1,000 files and 64 MB through includes; one zone parse
+at most 256 `$INCLUDE`s and 64 MB, and 1,000,000 records. A self-check PanelDNS requested (D-35)
+reports zones only in other views as a count, not by name. A contact email (D-37) is printable
+ASCII only. The `--no-acl` commands are shell-quoted. A sticky directory that others can write
+counts as shared for the hard-link refusal (D-30).
+
+**Release signing.** The sign-and-publish job checks, in both modes, that the tag is on main and
+isn't withdrawn (D-43), and in resign mode that it is the latest release. The workflow file is the
+tag's own copy, so this stops a mistaken dispatch; against someone who can push tags the boundary
+stays the environment's approval, with its deployment rules limited to `v*` tags and a tag
+ruleset, in the repository settings.
+
+**Not changed.** The write-back helper's unit keeps no `ProtectSystem=`: which paths whmapi1
+writes (cPanel's zone files, its caches and logs, named's configuration, its task queue) has not
+been measured on a cPanel server, and the CI service test has no cPanel to prove that a read-only
+`/usr` or `/etc` leaves it working. With the spool handled by descriptor the helper writes
+nothing else itself. Measure on the lab box before narrowing it. The default ACL on zone
+directories (D-22) is unchanged.
+
+**Tests.** Unit tests (Linux) plant links at the result's names; link `writeback/`, the outbox
+and the inbox to other directories; put a FIFO, a hard-linked file and an oversized file in the
+inbox; plant `.lock` as a link and as a FIFO; swap a file for a hard link between the check and
+the chown; leave a link at `accounts/` for `prepare-state`; put a FIFO at an `$INCLUDE`d name for
+enrol's planner and the BIND reader; and check that the child of `--check` has its own session
+and a pipe for its output. `packaging/ci/test-service.sh` runs the real helper as root under
+systemd on EL8 and EL9: a root file behind the agent user's links at the result's names is
+unchanged, a linked inbox is refused and nothing in its target removed, a reinstall with a link at
+`accounts/` leaves the link's target alone, and with `WRITEBACK=no` a spooled edit is removed and
+gets no result. `test-yum-repo.sh` runs `install.sh` (throw-away fingerprints pinned), checks the
+`.repo` it writes, has it refuse a key file with a second key and a host serving its own key, and
+records whether a `.repo` with the key's URL in `gpgkey=` takes the host's key.
+
+## D-43 Withdrawing a published version (7.12)
+
+**Why** (owner, 2026-11-30). 0.1.9 and 0.1.10 are superseded by 0.1.11 (D-42) and should no
+longer be installable from `packages.paneldns.com`. Pruning (five versions kept) would keep them
+for several releases, and nothing could take a version out of the repositories on purpose.
+
+**Decision.** `packaging/repo/withdrawn` lists the withdrawn versions, one per line, in one place.
+`publish.sh` reads it (a line that isn't a plain version stops the run) and, in release and in
+resign mode, removes every `.deb` and `.rpm` of each listed version from the APT pool and both YUM
+repositories before the metadata is rebuilt and signed, so they don't count towards the five kept.
+It refuses to publish a listed version again, and checks at the end that none is left in the tree
+or the APT metadata. The release workflow refuses to build or sign a withdrawn tag. `SHA256SUMS`
+is per release, so no later release's names them. The list in the release tag is the one that
+applies: an entry takes effect with the next release (a resign runs the latest release tag's
+copy). The GitHub releases and tags stay (the owner marks them withdrawn); the paneldns-packages
+history keeps the files.
+
+**Now withdrawn:** 0.1.9 and 0.1.10. Servers on them keep running until upgraded; `apt` and `dnf`
+offer 0.1.11.
+
+**Tests.** `packaging/ci/withdrawn-repo.sh` (CI signed-repo job, throw-away keys) builds real
+packages of 0.1.8, 0.1.9, 0.1.10 and 0.1.11, publishes the first three as earlier releases did,
+then 0.1.11 with the list, and checks that 0.1.9 and 0.1.10 are gone from the tree and from the
+APT and YUM metadata in both architectures, that the metadata verifies, that resign mode keeps
+them out, that publishing 0.1.10 again is refused, and that dnf (AlmaLinux 9) and apt (Debian)
+list only 0.1.8 and 0.1.11 and install 0.1.11.

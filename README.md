@@ -167,6 +167,7 @@ the agent.
 | `internal/engine/` | Scan, change detection, batching, retries, inventory, heartbeat |
 | `internal/backoff/` | Exponential backoff with full jitter |
 | `internal/state/` | Atomic state files in `/var/lib/paneldns-agent` |
+| `internal/safefs/` | How root touches the agent-owned state directory: by descriptor, never through a link (D-42) |
 | `internal/protocol/` | Ingest API: wire types, Ed25519 request signing, HTTPS client |
 | `internal/enrol/` | `enrol`: detection, key generation, enrolment, read ACLs |
 | `internal/host/` | Host name, OS, panel and public addresses |

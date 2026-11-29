@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -130,18 +131,30 @@ func TestAccountsDirAgrees(t *testing.T) {
 		t.Error(".goreleaser.yaml: no root:paneldns-agent 0750 directory entry for " + dir)
 	}
 	post := read("packaging/scripts/postinstall.sh")
-	if !strings.Contains(post, "\ninstall -d -m 0750 -o root -g paneldns-agent "+dir+"\n") {
-		t.Error("postinstall doesn't make " + dir)
+	// Made by the binary (D-42), never by install -d, which follows a link.
+	if !strings.Contains(post, "\n/usr/bin/paneldns-agent prepare-state >/dev/null\n") {
+		t.Error("postinstall doesn't make " + dir + " with prepare-state")
+	}
+	if strings.Contains(post, "install -d -m 0750 -o root -g paneldns-agent "+dir) {
+		t.Error("postinstall makes " + dir + " with install -d")
+	}
+	if config.StateDir+"/"+accounts.Dir != dir || accounts.DirMode != 0o750 {
+		t.Error("prepare-state makes another directory or mode")
 	}
 	if !strings.Contains(post, "\nrm -f "+config.StateDir+"/"+accounts.LegacyFile+" ") {
 		t.Error("postinstall doesn't remove the 0.1.9 export")
 	}
 }
 
-// TestApplyWritebacksRefusesWhenOff: a spooled edit is never made with
-// WRITEBACK off, and its result says why (D-36).
+// TestApplyWritebacksRefusesWhenOff: with WRITEBACK off a spooled edit is
+// never made, never read and never answered: it is removed, so the path
+// unit doesn't fire again, and no result is written (D-36, D-42).
 func TestApplyWritebacksRefusesWhenOff(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the root helper runs on Linux only")
+	}
 	rootSeams(t, host.PanelCPanel)
+	lookupAgentIDs = func() (int, int, error) { return os.Getuid(), os.Getgid(), nil }
 	called := false
 	runWHMAPI1 = func(context.Context, []string) ([]byte, error) { called = true; return nil, nil }
 	dir := t.TempDir()
@@ -150,9 +163,6 @@ func TestApplyWritebacksRefusesWhenOff(t *testing.T) {
 	w := protocol.Writeback{ID: 5, Nonce: "0123456789abcdef0123456789abcdef", Zone: "mapped.example", Owner: "alice", Action: "create",
 		Name: "x", Type: "A", New: &protocol.WritebackRecord{Name: "x", Type: "A", Content: "192.0.2.1", TTL: 300}, ExpiresAt: time.Now().Add(time.Hour).Unix()}
 	writeback.SpoolApplier{StateDir: dir}.Apply(context.Background(), w)
-	oldUID := fileUIDFunc
-	fileUIDFunc = func(fs.FileInfo) int { return -1 }
-	t.Cleanup(func() { fileUIDFunc = oldUID })
 
 	var out bytes.Buffer
 	if code := realMain([]string{"apply-writebacks", "--config", conf, "--state-dir", dir}, &out, &out); code != 0 {
@@ -161,12 +171,47 @@ func TestApplyWritebacksRefusesWhenOff(t *testing.T) {
 	if called {
 		t.Fatal("whmapi1 ran with WRITEBACK off")
 	}
-	b, err := os.ReadFile(filepath.Join(dir, writeback.OutboxDir, "5.json"))
-	var res protocol.WritebackResult
-	if err != nil || json.Unmarshal(b, &res) != nil || res.Status != protocol.WritebackFailed || res.Code != writeback.CodeUnsupported {
-		t.Fatalf("result %s %v", b, err)
+	if !strings.Contains(out.String(), "WRITEBACK is off") || !strings.Contains(out.String(), "1 spooled edits removed unread") {
+		t.Errorf("output: %s", out.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, writeback.OutboxDir)); err == nil {
+		t.Fatal("a result was written with WRITEBACK off")
 	}
 	if _, err := os.Stat(filepath.Join(dir, writeback.InboxDir, "5.json")); err == nil {
+		t.Fatal("spooled edit kept")
+	}
+}
+
+// TestApplyWritebacksOn: with WRITEBACK on, the helper reads the agent's
+// edit, checks it again and leaves the result in the outbox for the agent.
+func TestApplyWritebacksOn(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the root helper runs on Linux only")
+	}
+	rootSeams(t, host.PanelCPanel)
+	lookupAgentIDs = func() (int, int, error) { return os.Getuid(), os.Getgid(), nil }
+	called := false
+	runWHMAPI1 = func(context.Context, []string) ([]byte, error) { called = true; return nil, nil }
+	dir := t.TempDir()
+	conf := filepath.Join(dir, "paneldns-agent.conf")
+	os.WriteFile(conf, []byte("PANELDNS_URL=https://app.example.com\nZONES_FILE=/nonexistent/named.conf\nWRITEBACK=yes\n"), 0o640)
+	w := protocol.Writeback{ID: 6, Nonce: "0123456789abcdef0123456789abcdef", Zone: "mapped.example", Owner: "alice", Action: "create",
+		Name: "x", Type: "A", New: &protocol.WritebackRecord{Name: "x", Type: "A", Content: "192.0.2.1", TTL: 300}, ExpiresAt: time.Now().Add(time.Hour).Unix()}
+	writeback.SpoolApplier{StateDir: dir}.Apply(context.Background(), w)
+
+	var out bytes.Buffer
+	if code := realMain([]string{"apply-writebacks", "--config", conf, "--state-dir", dir}, &out, &out); code != 0 {
+		t.Fatalf("code %d: %s", code, out.String())
+	}
+	if called {
+		t.Fatal("whmapi1 ran for an edit no owner file confirms")
+	}
+	b, err := os.ReadFile(filepath.Join(dir, writeback.OutboxDir, "6.json"))
+	var res protocol.WritebackResult
+	if err != nil || json.Unmarshal(b, &res) != nil || res.Status != protocol.WritebackFailed || res.Code != writeback.CodeNotOwner || res.Nonce != w.Nonce {
+		t.Fatalf("result %s %v (%s)", b, err, out.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, writeback.InboxDir, "6.json")); err == nil {
 		t.Fatal("spooled edit kept")
 	}
 }

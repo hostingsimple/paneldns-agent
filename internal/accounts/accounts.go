@@ -65,8 +65,11 @@ const (
 )
 
 var (
-	userRe  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
-	emailRe = regexp.MustCompile(`^[^@\s"<>(),;:\\[\]]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$`)
+	userRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+	// The local part: RFC 5322 atext and dots, printable ASCII only. A
+	// negated class let through control characters (ESC, NUL, DEL) and
+	// non-ASCII, which would reach PanelDNS's pages and logs (review L-12).
+	emailRe = regexp.MustCompile(`^[A-Za-z0-9.!#$%&'*+/=?^_\x60{|}~-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$`)
 )
 
 // ValidUser reports whether name is a panel username the agent sends

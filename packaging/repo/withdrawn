@@ -1,0 +1,12 @@
+# Versions withdrawn from packages.paneldns.com (docs/DECISIONS.md D-43).
+#
+# One package version per line (as in the file names, without the "v" of the tag); "#" starts a
+# comment. publish.sh removes every .deb and .rpm of each from the APT pool and the YUM
+# repositories, in release and in resign mode, before the metadata is rebuilt and signed, and
+# refuses to publish one of them again. The release workflow refuses to sign a withdrawn tag.
+# Git history of paneldns-packages keeps the removed files; the GitHub releases and tags stay.
+#
+# To withdraw a version: add it here and release the next version. A resign runs the copy of
+# this file in the latest release tag, so an entry takes effect with the release that adds it.
+0.1.9
+0.1.10

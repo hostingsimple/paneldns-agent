@@ -88,7 +88,10 @@ func fileType(m uint32) fs.FileMode {
 }
 
 // sharedDir reports whether a user other than root can add, remove or
-// rename entries in the directory st describes.
+// rename entries in the directory st describes. A sticky directory that
+// others can write (1777) counts: the sticky bit stops them removing
+// root's entries, not adding a new one, such as a hard link at a planned
+// name that doesn't exist yet (review I-6).
 func sharedDir(st *syscall.Stat_t) bool {
-	return st.Uid != 0 || (st.Mode&0o022 != 0 && st.Mode&syscall.S_ISVTX == 0)
+	return st.Uid != 0 || st.Mode&0o022 != 0
 }

@@ -44,7 +44,7 @@ func afterEnrol(o afterOptions) func(context.Context, config.Config, enrol.Detec
 		if o.noACL {
 			fmt.Fprintln(o.out, "--no-acl: run these yourself:")
 			for _, c := range plan.Commands() {
-				fmt.Fprintln(o.out, "  "+strings.Join(c, " "))
+				fmt.Fprintln(o.out, "  "+shellJoin(c))
 			}
 		} else if err := enrol.ApplyACLs(plan, nil); err != nil {
 			return err

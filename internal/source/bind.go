@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -20,6 +19,7 @@ import (
 
 	"github.com/hostingsimple/paneldns-agent/internal/config"
 	"github.com/hostingsimple/paneldns-agent/internal/namedconf"
+	"github.com/hostingsimple/paneldns-agent/internal/safefs"
 	"github.com/hostingsimple/paneldns-agent/internal/syspath"
 	"github.com/hostingsimple/paneldns-agent/internal/zonefile"
 )
@@ -85,14 +85,13 @@ func (b *BIND) readZoneFile(p string) ([]byte, error) {
 		}
 		data = d
 	} else {
-		f, err := os.Open(p)
+		// A regular file only, opened without blocking: a FIFO at an
+		// included name would otherwise stop the scan (review L-7).
+		d, err := safefs.ReadRegular(p, MaxCompiledSize)
 		if err != nil {
 			return nil, err
 		}
-		defer f.Close()
-		if data, err = io.ReadAll(io.LimitReader(f, MaxCompiledSize+1)); err != nil {
-			return nil, err
-		}
+		data = d
 	}
 	if len(data) > MaxCompiledSize {
 		return nil, fmt.Errorf("%s is larger than %d bytes", p, MaxCompiledSize)
@@ -284,7 +283,7 @@ func (b *BIND) Read(ctx context.Context, ref ZoneRef) ([]zonefile.RR, error) {
 		if err != nil {
 			return nil, err
 		}
-		return zonefile.Parse(FilterCompileOutput(out), zonefile.Options{Origin: origin, File: z.Name + " (named-compilezone)"})
+		return zonefile.Parse(FilterCompileOutput(out), zonefile.Options{Origin: origin, File: z.Name + " (named-compilezone)", MaxRecords: zonefile.DefaultMaxRecords})
 	}
 	// Built-in parser: no journal, text format only.
 	if z.Format != "text" {
@@ -297,7 +296,7 @@ func (b *BIND) Read(ctx context.Context, ref ZoneRef) ([]zonefile.RR, error) {
 	if err != nil {
 		return nil, err
 	}
-	return zonefile.Parse(data, zonefile.Options{
+	return zonefile.Parse(data, zonefile.Options{MaxRecords: zonefile.DefaultMaxRecords,
 		Origin: origin, File: z.File, IncludeDir: conf.Directory,
 		IncludeRoot: b.Chroot, ReadFile: func(name string) ([]byte, error) {
 			if err := includeAllowed(path.Clean(name), roots); err != nil {
@@ -360,6 +359,11 @@ func (b *BIND) checkIncludes(conf *namedconf.Conf, z namedconf.Zone, roots []str
 		}
 		for _, m := range includeDirective.FindAllSubmatch(data, -1) {
 			p := strings.Trim(string(m[1]), `"`)
+			// named's lexer reads "\ " and "\"" as part of a name, so the
+			// name named opens is not the one matched here: refused.
+			if strings.ContainsRune(p, '\\') {
+				return fmt.Errorf("zone %s (%s): $INCLUDE %s: a backslash in an $INCLUDE name is not supported", z.Name, file, p)
+			}
 			if !path.IsAbs(p) {
 				p = path.Join(conf.Directory, p)
 			} else if b.Chroot != "" {

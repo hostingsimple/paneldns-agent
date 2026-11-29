@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -363,38 +362,6 @@ func TestCPanelCalls(t *testing.T) {
 	}
 	if _, err := cp.Apply(ctx, edit("create", nil, &protocol.WritebackRecord{Name: "x", Type: "A", Content: "192.0.2.1", TTL: 300})); err == nil || !strings.Contains(err.Error(), "Invalid zone") {
 		t.Fatalf("refusal: %v", err)
-	}
-}
-
-func TestSpoolInboxAndOutbox(t *testing.T) {
-	dir := t.TempDir()
-	w := createShop(t)
-	pending, err := SpoolApplier{StateDir: dir}.Apply(context.Background(), w)
-	if err != nil || !pending {
-		t.Fatalf("spool: %v %v", pending, err)
-	}
-	owner := func(fs.FileInfo) int { return 1000 }
-	ws, paths, err := Inbox(dir, 1000, owner)
-	if err != nil || len(ws) != 1 || ws[0].ID != w.ID || len(paths) != 1 {
-		t.Fatalf("inbox: %+v %v", ws, err)
-	}
-	// A file the agent user doesn't own is removed, never acted on.
-	ws, _, _ = Inbox(dir, 1000, func(fs.FileInfo) int { return 0 })
-	if len(ws) != 0 {
-		t.Fatalf("someone else's file taken: %+v", ws)
-	}
-	if _, err := os.Stat(paths[0]); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("foreign file kept: %v", err)
-	}
-	if err := WriteResult(dir, protocol.WritebackResult{ID: w.ID, Nonce: w.Nonce, Status: protocol.WritebackApplied}, -1, -1); err != nil {
-		t.Fatal(err)
-	}
-	res := SpoolApplier{StateDir: dir}.Results()
-	if len(res) != 1 || res[0].ID != w.ID {
-		t.Fatalf("results %+v", res)
-	}
-	if again := (SpoolApplier{StateDir: dir}).Results(); len(again) != 0 {
-		t.Fatalf("results read twice: %+v", again)
 	}
 }
 

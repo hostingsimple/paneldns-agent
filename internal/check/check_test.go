@@ -295,3 +295,19 @@ zone "example.com" { type master; file "example.com.db"; };`), 0o644)
 		t.Fatalf("failures:\n%s", messages(r, Fail))
 	}
 }
+
+// Review L-9: a check PanelDNS requested reports zones only in other views
+// as a count; a check the admin runs still names them.
+func TestRequestedCheckCountsOtherViewZones(t *testing.T) {
+	env := baseEnv(t)
+	r := Run(context.Background(), env)
+	if !strings.Contains(messages(r, Info), "intranet.example.com") {
+		t.Fatalf("the admin's check doesn't name the other-view zone: %s", messages(r, Info))
+	}
+	env = baseEnv(t)
+	env.Requested = true
+	r = Run(context.Background(), env)
+	if got := messages(r, Info); strings.Contains(got, "intranet.example.com") || !strings.Contains(got, "1 zones only in other views") {
+		t.Fatalf("requested check: %s", got)
+	}
+}

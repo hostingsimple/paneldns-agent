@@ -56,6 +56,18 @@ type Options struct {
 // MaxIncludeDepth bounds nested $INCLUDE.
 const MaxIncludeDepth = 8
 
+// Limits on the work one Parse does through $INCLUDE (review L-10): the
+// same file may be included many times at each level, so depth alone
+// doesn't bound it.
+const (
+	MaxIncludes      = 256
+	MaxIncludedBytes = 64 << 20
+)
+
+// DefaultMaxRecords is the record limit the agent's sources use: far above
+// any hosting zone, and well under the service's memory limit.
+const DefaultMaxRecords = 1_000_000
+
 // Error is a parse error with its position.
 type Error struct {
 	File string
@@ -71,10 +83,12 @@ func (e *Error) Error() string {
 }
 
 type parser struct {
-	opt        Options
-	rrs        []RR
-	defaultTTL int64 // $TTL, -1 when unset
-	lastTTL    int64 // last explicit TTL, -1 when unset
+	opt           Options
+	includes      int
+	includedBytes int64
+	rrs           []RR
+	defaultTTL    int64 // $TTL, -1 when unset
+	lastTTL       int64 // last explicit TTL, -1 when unset
 }
 
 // Parse reads a master file and returns its records in file order.
@@ -173,6 +187,11 @@ func (p *parser) parse(data []byte, file, origin string, depth int) error {
 				b, err := p.opt.ReadFile(name)
 				if err != nil {
 					return errf("$INCLUDE %s: %v", name, err)
+				}
+				p.includes++
+				p.includedBytes += int64(len(b))
+				if p.includes > MaxIncludes || p.includedBytes > MaxIncludedBytes {
+					return errf("$INCLUDE %s: more than %d includes or %d bytes included", name, MaxIncludes, MaxIncludedBytes)
 				}
 				// The included file's origin changes stay inside it
 				// (RFC 1035 section 5.1).

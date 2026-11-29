@@ -238,6 +238,7 @@ jobs:
       ALMA_IMAGE: almalinux:9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047
       ROCKY8_IMAGE: rockylinux:8@sha256:bb506c7fb739275cb4af329f8ff21c558af43b4398bf1bb3d93ae417dac92732
       ROCKY9_IMAGE: rockylinux:9@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4
+      DEBIAN_IMAGE: debian:13@sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -405,6 +406,12 @@ jobs:
             echo "::endgroup::"
             [ "$rc" = 0 ] || { echo "test-yum-repo.sh failed on $v"; exit "$rc"; }
           done
+      - name: withdrawn versions are removed from both repositories, and dnf and apt install the next (D-43)
+        run: |
+          set -eu
+          export GORELEASER="$RUNNER_TEMP/bin/goreleaser" ED_PUB="$RUNNER_TEMP/keys/ed.pub"
+          export SIGN_FPR="$SIGNING_FINGERPRINT" RPM_FPR="$RPM_RSA_FINGERPRINT"
+          sh packaging/ci/withdrawn-repo.sh "$RUNNER_TEMP/withdrawn"
       - name: delete the throw-away keys
         if: always()
         run: |

@@ -13,11 +13,30 @@
 #   GNUPGHOME   the throw-away keyring of import-keys.sh, passphrases cached in gpg-agent
 #   KEEP        versions kept per architecture and format (default 5)
 #   VALID_DAYS  APT Valid-Until, in days (default 30; spec 7.10, owner decision 2026-11-21)
+#   WITHDRAWN   list of withdrawn versions (default $AGENT/packaging/repo/withdrawn, D-43)
 set -eu
 
 : "${MODE:?}" "${REPO:?}" "${AGENT:?}" "${SIGN_FPR:?}" "${RPM_FPR:?}" "${GNUPGHOME:?}"
 KEEP="${KEEP:-5}"
 VALID_DAYS="${VALID_DAYS:-30}"
+WITHDRAWN="${WITHDRAWN:-$AGENT/packaging/repo/withdrawn}"
+
+# withdrawn_versions: the versions in $WITHDRAWN, one per line (D-43). An entry that isn't a
+# plain version stops the run rather than matching more than it says.
+withdrawn_versions() {
+	sed -e 's/#.*//' -e 's/[[:space:]]//g' "$WITHDRAWN" | while read -r v; do
+		[ -n "$v" ] || continue
+		case "$v" in
+			*[!0-9A-Za-z.~+]* | [!0-9]*)
+				echo "$WITHDRAWN: '$v' is not a version" >&2
+				exit 1
+				;;
+		esac
+		echo "$v"
+	done
+}
+# Read once up front, so a bad list fails before anything changes.
+withdrawn="$(withdrawn_versions)"
 
 # APT stays on the Ed25519 key alone (D-40).
 gpgsign() {
@@ -31,6 +50,14 @@ mkdir -p "$pool" apt/dists/stable/main/binary-amd64 apt/dists/stable/main/binary
 
 if [ "$MODE" = release ]; then
 	: "${DIST:?}"
+	# A withdrawn version is never published again.
+	for v in $withdrawn; do
+		for f in "$DIST"/paneldns-agent_"$v"_*.deb "$DIST"/paneldns-agent-"$v"-*.rpm; do
+			[ -e "$f" ] || continue
+			echo "$f is version $v, which is withdrawn ($WITHDRAWN): refusing" >&2
+			exit 1
+		done
+	done
 	found=0
 	for f in "$DIST"/*.deb; do [ -e "$f" ] && cp "$f" "$pool/" && found=1; done
 	for f in "$DIST"/*.x86_64.rpm; do [ -e "$f" ] && cp "$f" rpm/x86_64/ && found=1; done
@@ -40,6 +67,16 @@ elif [ "$MODE" != resign ]; then
 	echo "MODE must be release or resign" >&2
 	exit 1
 fi
+
+# Withdrawn versions (D-43) are removed in both modes, before pruning, so they don't count
+# towards $KEEP. Git history keeps the removed files.
+for v in $withdrawn; do
+	for old in "$pool"/paneldns-agent_"$v"_*.deb rpm/x86_64/paneldns-agent-"$v"-*.rpm rpm/aarch64/paneldns-agent-"$v"-*.rpm; do
+		[ -e "$old" ] || continue
+		echo "removing withdrawn $old"
+		rm -f -- "$old"
+	done
+done
 
 # Pruning (spec 7.12): keep the newest $KEEP versions per architecture and
 # format. Git history keeps the removed files.
@@ -134,4 +171,15 @@ for d in rpm/x86_64 rpm/aarch64; do
 	echo "$d/repodata/repomd.xml.asc: signed by $RPM_FPR and $SIGN_FPR"
 done
 rm -rf "$check"
-echo "repository tree updated (mode $MODE, Valid-Until in $VALID_DAYS days)"
+# Self-check: no withdrawn version is left in the tree or in the metadata just signed.
+for v in $withdrawn; do
+	if ls "$pool" rpm/x86_64 rpm/aarch64 | grep -q -e "^paneldns-agent_${v}_" -e "^paneldns-agent-${v}-"; then
+		echo "withdrawn version $v is still in the repository tree" >&2
+		exit 1
+	fi
+	if grep -q -x "Version: $v" apt/dists/stable/main/binary-*/Packages; then
+		echo "withdrawn version $v is still in the APT metadata" >&2
+		exit 1
+	fi
+done
+echo "repository tree updated (mode $MODE, Valid-Until in $VALID_DAYS days; withdrawn: $(echo $withdrawn))"

@@ -21,6 +21,7 @@ import (
 	"github.com/hostingsimple/paneldns-agent/internal/namedconf"
 	"github.com/hostingsimple/paneldns-agent/internal/owners"
 	"github.com/hostingsimple/paneldns-agent/internal/protocol"
+	"github.com/hostingsimple/paneldns-agent/internal/safefs"
 	"github.com/hostingsimple/paneldns-agent/internal/state"
 	"github.com/hostingsimple/paneldns-agent/internal/version"
 )
@@ -236,29 +237,23 @@ func chownState(dir string) error {
 	}
 	uid, _ := strconv.Atoi(u.Uid)
 	gid, _ := strconv.Atoi(u.Gid)
-	for _, p := range stateFiles(dir) {
-		if err := os.Lchown(p, uid, gid); err != nil {
-			return err
-		}
+	// D-42: the directory and each file are checked and changed on their
+	// own descriptors: the agent user may own the directory already (a
+	// re-enrol) and rename entries in it between a check and a chown.
+	d, err := safefs.OpenDir(dir)
+	if err != nil {
+		return err
 	}
-	return nil
+	defer d.Close()
+	if err := d.Chown(uid, gid); err != nil {
+		return err
+	}
+	_, err = safefs.ChownFiles(d, stateNames, uid, gid, nil)
+	return err
 }
 
-// stateFiles lists what enrol gives the agent user: the state directory
-// and the files enrol wrote in it, when they are regular files with one
-// link. Not a walk of the directory: the agent user owns it, and a hard
-// link it placed there (where fs.protected_hardlinks is off) would have
-// root hand it any file.
-func stateFiles(dir string) []string {
-	out := []string{dir}
-	for _, n := range []string{state.KeyFile, state.IdentityFile, state.SequenceFile, state.StateFile, state.LockFile, "pdns-api-key"} {
-		p := filepath.Join(dir, n)
-		if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() && linkCount(fi) <= 1 {
-			out = append(out, p)
-		}
-	}
-	return out
-}
+// stateNames are the files enrol writes in the state directory.
+var stateNames = []string{state.KeyFile, state.IdentityFile, state.SequenceFile, state.StateFile, state.LockFile, "pdns-api-key"}
 
 // DetectAll detects the zone source and the panel's owner file.
 var DetectAll = func() (Detected, error) {
