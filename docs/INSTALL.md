@@ -9,7 +9,7 @@ Two signing keys (docs/DECISIONS.md D-40):
 | Key | Signs | Fingerprint |
 |---|---|---|
 | `gpg.key` (Ed25519) | `.deb` packages, the APT metadata, `SHA256SUMS`, and the YUM metadata | `AAE3 B3B1 258C AAB0 ED1A  E1C3 697D 46A6 32CB 9283` |
-| `gpg-rsa.key` (RSA 4096) | `.rpm` packages and the YUM metadata, from 0.1.9 | `727B 68E4 EF86 2694 0BD8  FEE1 802A 6630 0367 7AAB` |
+| `gpg-rsa.key` (RSA 4096) | `.rpm` packages and the YUM metadata, from 0.1.10 | `727B 68E4 EF86 2694 0BD8  FEE1 802A 6630 0367 7AAB` |
 
 The `.rpm` packages are signed with an RSA key because RHEL 8's rpm can't read Ed25519 keys or
 signatures. Check a key before trusting it:
