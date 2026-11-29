@@ -19,9 +19,6 @@ Support on more RHEL-family releases checked: Rocky Linux 8 and 9, AlmaLinux 8 a
   an Ed25519 signature. The `.deb` packages, the APT metadata and `SHA256SUMS` stay on the
   Ed25519 key. `paneldns.repo` now names `gpg-rsa.key`, and the RHEL-family install command
   imports it instead of `gpg.key`; `packaging/install.sh` checks its fingerprint.
-
-### Added
-
 - **The agent refuses denied addresses itself (D-39).** Every connection it makes (the PanelDNS
   API, enrolment, the PowerDNS API, its DNS lookups, anything on Go's default HTTP client) goes
   through one `net.Dialer` `Control` hook that checks the resolved address at connect time against
