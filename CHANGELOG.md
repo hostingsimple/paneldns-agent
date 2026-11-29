@@ -8,8 +8,7 @@ All notable changes to this project are listed here. The format follows
 
 ## [0.1.10] - 2026-11-29
 
-The account-emails export works (it failed in 0.1.9). Otherwise the same as 0.1.9, which was tagged
-but not published: 0.1.10 is the first published release with everything listed under 0.1.9.
+The account-emails export works (it failed in 0.1.9). Otherwise the same as 0.1.9.
 
 ### Fixed
 
