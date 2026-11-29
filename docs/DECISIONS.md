@@ -1218,6 +1218,13 @@ replaces D-41's view that the write-back spool needed nothing more.
 - **The package** makes `accounts/` with `paneldns-agent prepare-state` (root, from
   postinstall) instead of `install -d`, which follows a link: a link or a file at the name is
   removed, the directory made, and its owner and mode set on its descriptor.
+- **The accounts helper's unit no longer has `StateDirectory=paneldns-agent/accounts`** (D-41).
+  Measured in CI with a link at `accounts/`: systemd 239 (EL8) set the link target's mode to
+  0750, and systemd 252 (EL9) gave it the group `paneldns-agent`, before the helper started.
+  `ReadWritePaths=-/var/lib/paneldns-agent/accounts` keeps the directory writable when it is
+  there; the package makes it, and `export-accounts` refuses anything but a root-owned directory.
+  Inside the agent's own sandbox `accounts/` is a read-only mount point, which it can't rename,
+  so the link needs the agent user outside its unit, or a server where the directory is missing.
 - **Files root reads before deciding to trust them** (enrol's and `fix-acls`' plan: named.conf,
   its includes, zone files and their `$INCLUDE`s) are opened without blocking and must be
   regular files of at most 32 MB, so a FIFO, or a link to a device, at a name can't hang enrol,

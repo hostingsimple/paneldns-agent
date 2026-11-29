@@ -242,8 +242,8 @@ mode right before each run. Check that it worked with
 `ACCOUNT_EMAILS=yes` never sent anything. The 0.1.10 package removes a file left at that path (by
 `export-accounts` run by hand as root); the agent no longer reads it, and the timer writes the new
 one within the hour. Nothing else to do. On a tarball install, make the directory yourself
-(`sudo install -d -m 0750 -o root -g paneldns-agent /var/lib/paneldns-agent/accounts`, or let the
-helper's unit make it on its first run) and remove the old file.
+(`sudo paneldns-agent prepare-state`, which also replaces anything else at that name; the helper's
+unit no longer makes it, D-42) and remove the old file.
 
 **Portal edits** (cPanel, and PowerDNS servers such as CyberPanel): a client's edit in the
 PanelDNS portal is made in the panel by this agent, then synced as usual. Only A, AAAA, CNAME, MX,

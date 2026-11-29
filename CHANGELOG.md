@@ -15,7 +15,8 @@ the values passed to the panel; upgrading is recommended for every server.
   enrol, `--check` run as root and the package's postinstall open the state directory and its
   subdirectories once, without following links, check owner and type on the descriptor, and do
   every read, write, chown, rename and removal relative to it. The new `paneldns-agent
-  prepare-state` makes `accounts/` for the package.
+  prepare-state` makes `accounts/` for the package, and the accounts helper's unit no longer
+  uses `StateDirectory=` for it.
 - **The write-back helper does nothing with the spool while `WRITEBACK=no`**: spooled edits are
   removed unread and no result is written.
 - **Write-back values are checked more strictly**: no control characters in any field, a CAA

@@ -97,8 +97,9 @@ INSTALL_TEST_BASE="$base/good" sh /tmp/install-test.sh
 installed || fail "install.sh did not install"
 signed_by_rsa
 # It wrote the published .repo itself, and kept exactly the verified key.
-sed "s|https://packages.paneldns.com|$base/good|g" /tmp/published.repo | cmp - /etc/yum.repos.d/paneldns.repo \
-	|| { diff /tmp/published.repo /etc/yum.repos.d/paneldns.repo || true; fail "install.sh's .repo differs from the published one"; }
+# (Shell comparison: minimal EL9 images have no cmp or diff.)
+[ "$(sed "s|https://packages.paneldns.com|$base/good|g" /tmp/published.repo)" = "$(cat /etc/yum.repos.d/paneldns.repo)" ] \
+	|| { cat /etc/yum.repos.d/paneldns.repo; fail "install.sh's .repo differs from the published one"; }
 [ "$(gpg --batch --with-colons --show-keys "$keyfile" | grep -c '^pub:')" = 1 ] || fail "$keyfile holds more than one key"
 gpg --batch --with-colons --show-keys "$keyfile" | grep -qi ":$RSA_KEYID:" || fail "$keyfile is not the RSA key"
 

@@ -102,19 +102,23 @@ func TestExportAccountsRefusesForeignDir(t *testing.T) {
 }
 
 // TestAccountsDirAgrees pins the accounts directory everywhere it is named
-// (D-41): the helper's unit may write only there, systemd and the package
-// make it root:paneldns-agent 0750, the agent's unit has it read-only, and
-// postinstall makes it and removes a 0.1.9 export.
+// (D-41, D-42): the helper's unit may write only there, the package makes it
+// root:paneldns-agent 0750 (not systemd), the agent's unit has it read-only,
+// and postinstall makes it and removes a 0.1.9 export.
 func TestAccountsDirAgrees(t *testing.T) {
 	dir := config.StateDir + "/" + accounts.Dir
 	acc := unitSettings(t, "paneldns-agent-accounts.service")
 	for k, v := range map[string]string{
-		"ReadWritePaths": dir, "StateDirectory": "paneldns-agent/" + accounts.Dir, "StateDirectoryMode": "0750",
+		"ReadWritePaths": "-" + dir,
 		"User": "root", "Group": "paneldns-agent", "UMask": "0077",
 	} {
 		if len(acc[k]) != 1 || acc[k][0] != v {
 			t.Errorf("accounts unit: %s=%q, want %q", k, acc[k], v)
 		}
+	}
+	// D-42: not StateDirectory=, which follows a link at the name.
+	if _, ok := acc["StateDirectory"]; ok {
+		t.Error("accounts unit: StateDirectory= set")
 	}
 	agent := unitSettings(t, "paneldns-agent.service")
 	if got := agent["ReadOnlyPaths"]; len(got) != 1 || got[0] != "-"+dir {

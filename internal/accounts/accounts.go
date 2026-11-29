@@ -27,7 +27,7 @@ import (
 )
 
 // Where the export lives (D-41). Dir is in the state directory, root:paneldns-agent
-// 0750, made by the package (and by the helper unit's StateDirectory=); File in it
+// 0750, made by the package (paneldns-agent prepare-state, D-42); File in it
 // is root:paneldns-agent 0640. The state directory itself is the agent user's 0700,
 // which the root helper, without CAP_DAC_OVERRIDE, can search but not write.
 const (

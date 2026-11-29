@@ -173,16 +173,19 @@ rpm -U --replacepkgs "$pkg" || fail "reinstall (postinstall) failed"
 [ "$(stat -c '%a %U %G' "$acc")" = "750 root paneldns-agent" ] || fail "accounts directory after postinstall: $(stat -c '%a %U %G' "$acc")"
 rm -rf "$acc.x"
 
-echo "== evidence (I-7): systemd's StateDirectory= with a link at accounts/"
+echo "== the accounts helper's unit never changes a link's target at accounts/ (D-42)"
+# systemd 239 and 252 follow such a link for StateDirectory=, so the unit doesn't use it.
 as_agent sh -c 'rm -rf "$1.y"; mv "$1" "$1.y" && ln -s /var/lib/paneldns-ci-victim "$1"' sh "$acc" || fail "could not swap accounts/"
-systemctl start paneldns-agent-accounts.service >/dev/null 2>&1 && r=started || r=failed
-echo "I-7: $(systemctl --version | head -n 1): accounts service $r; link target now $(stat -c '%a %U %G' /var/lib/paneldns-ci-victim); accounts is $(stat -c '%F %a %U %G' "$acc")"
+systemctl start paneldns-agent-accounts.service >/dev/null 2>&1 && fail "the accounts helper wrote through a link at accounts/"
+[ "$(stat -c '%a %U %G' /var/lib/paneldns-ci-victim)" = "700 root root" ] || fail "the accounts helper's start changed the link's target: $(stat -c '%a %U %G' /var/lib/paneldns-ci-victim)"
+[ -z "$(ls -A /var/lib/paneldns-ci-victim)" ] || fail "the accounts helper wrote into the link's target: $(ls -A /var/lib/paneldns-ci-victim)"
 systemctl reset-failed paneldns-agent-accounts.service 2>/dev/null || true
-rm -f "$acc" 2>/dev/null || rm -rf "$acc"
+rm -f "$acc"
 mv "$acc.y" "$acc"
-chown root:paneldns-agent "$acc"
-chmod 0750 "$acc"
 rm -rf /var/lib/paneldns-ci-victim
+# prepare-state replaced accounts/ above, so the export is written again for the probes below.
+systemctl start paneldns-agent-accounts.service || fail "the accounts helper failed after the link tests: $(journalctl -u paneldns-agent-accounts.service --no-pager -o cat | tail -n 5)"
+[ "$(as_agent cat "$exp")" = '{"alice":"alice@example.com"}' ] || fail "no export after the link tests"
 
 # probe UNIT: replace ExecStart with /ci/sandbox-probe.sh and print what it reports.
 probe() {
