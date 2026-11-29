@@ -4,7 +4,7 @@
 #
 #   test-yum-repo.sh BASE_URL      e.g. http://127.0.0.1:8080
 #
-# Environment: RSA_SUBKEY (long key ID of the throw-away RSA signing subkey).
+# Environment: RSA_KEYID (long key ID of the throw-away RSA signing key).
 #
 # Proves, with gpgcheck=1 and repo_gpgcheck=1 from the published paneldns.repo:
 #   - the install command works, and dnf alone (importing gpgkey= itself) works;
@@ -16,7 +16,7 @@
 set -eu
 
 base="$1"
-: "${RSA_SUBKEY:?}"
+: "${RSA_KEYID:?}"
 el="$(rpm -E %rhel)"
 fail() { echo "FAIL (EL$el): $*" >&2; exit 1; }
 say() { echo "== EL$el: $*"; }
@@ -69,7 +69,7 @@ refused() {
 signed_by_rsa() {
 	sig="$(rpm -q --qf '%{RSAHEADER:pgpsig}' paneldns-agent)"
 	echo "$sig"
-	echo "$sig" | grep -qi "^RSA/.*key id $RSA_SUBKEY" || fail "installed package not signed by the RSA subkey $RSA_SUBKEY: $sig"
+	echo "$sig" | grep -qi "^RSA/.*key id $RSA_KEYID" || fail "installed package not signed by the RSA key $RSA_KEYID: $sig"
 }
 
 # The distribution's own dependencies first (acl, systemd, shadow-utils), so the later

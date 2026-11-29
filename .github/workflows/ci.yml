@@ -280,7 +280,7 @@ jobs:
             echo "AGENT=$RUNNER_TEMP/agent"
             echo "SIGNING_FINGERPRINT=$(cat "$RUNNER_TEMP/keys/ed.fpr")"
             echo "RPM_RSA_FINGERPRINT=$(cat "$RUNNER_TEMP/keys/rsa.fpr")"
-            echo "RSA_SUBKEY=$(cat "$RUNNER_TEMP/keys/rsa.sub")"
+            echo "RSA_KEYID=$(cat "$RUNNER_TEMP/keys/rsa.keyid")"
           } >> "$GITHUB_ENV"
       - name: check-keys.sh accepts the throw-away keys and refuses wrong ones
         run: |
@@ -303,7 +303,9 @@ jobs:
           refused 'expected algorithm 1' AGENT="$RUNNER_TEMP/swapped" RPM_RSA_FINGERPRINT="$SIGNING_FINGERPRINT"
           cat "$RUNNER_TEMP/keys/rsa.pub" "$RUNNER_TEMP/keys/attacker.pub" > "$RUNNER_TEMP/swapped/packaging/gpg-rsa.key"
           refused 'must hold exactly one' AGENT="$RUNNER_TEMP/swapped"
-      - name: import-keys.sh refuses an online primary, an empty secret and a wrong passphrase
+          echo 'PLACEHOLDER - not a key.' > "$RUNNER_TEMP/swapped/packaging/gpg-rsa.key"
+          refused 'gpg-rsa.key is still a placeholder' AGENT="$RUNNER_TEMP/swapped"
+      - name: import-keys.sh refuses an online Ed25519 primary, an empty secret and a wrong passphrase
         run: |
           set -eu
           k="$RUNNER_TEMP/keys"
@@ -331,7 +333,8 @@ jobs:
             grep -q -- "$want" "$RUNNER_TEMP/import.txt" || { cat "$RUNNER_TEMP/import.txt"; echo "refused, but not with '$want'"; exit 1; }
             echo "refused: $(tail -n 1 "$RUNNER_TEMP/import.txt")"
           }
-          refused 'primary must stay offline' RPM_RSA_FINGERPRINT="$full_fpr" PACKAGES_RPM_RSA_KEY="$full" PACKAGES_RPM_RSA_PASSPHRASE=full-primary
+          # The Ed25519 primary must stay offline; the RSA key may sign with its primary.
+          refused 'primary must stay offline' SIGNING_FINGERPRINT="$full_fpr" PACKAGES_SIGNING_KEY="$full" PACKAGES_SIGNING_PASSPHRASE=full-primary
           refused 'PACKAGES_RPM_RSA_KEY secret is empty' PACKAGES_RPM_RSA_KEY=
           refused 'PACKAGES_RPM_RSA_KEY passphrase secret is empty' PACKAGES_RPM_RSA_PASSPHRASE=
           refused 'passphrase does not unlock' PACKAGES_RPM_RSA_PASSPHRASE=wrong
@@ -348,7 +351,7 @@ jobs:
           # The attacker key, for the refusal tests only.
           gpg --batch --quiet --import "$k/attacker.sec"
           for g in $(gpg --batch --with-colons --with-keygrip --list-secret-keys "$(cat "$k/attacker.fpr")" \
-              | awk -F: '$1 == "ssb" { s = 1 } $1 == "grp" && s { print $10; s = 0 }'); do
+              | awk -F: '$1 == "sec" || $1 == "ssb" { s = ($12 ~ /s/ && $15 != "#") } $1 == "grp" && s { print $10; s = 0 }'); do
             "$(gpgconf --list-dirs libexecdir)/gpg-preset-passphrase" --preset "$g" < "$k/attacker.pass"
           done
           gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "sec" || $1 == "ssb" { print $1, $5, $12, $15 }'
@@ -392,7 +395,7 @@ jobs:
             eval img=\$${v}_IMAGE
             echo "::group::$v"
             rc=0
-            docker run --rm --network host -e RSA_SUBKEY -v "$PWD/packaging/ci:/ci:ro" "$img" \
+            docker run --rm --network host -e RSA_KEYID -v "$PWD/packaging/ci:/ci:ro" "$img" \
               sh /ci/test-yum-repo.sh http://127.0.0.1:8080 || rc=$?
             echo "::endgroup::"
             [ "$rc" = 0 ] || { echo "test-yum-repo.sh failed on $v"; exit "$rc"; }

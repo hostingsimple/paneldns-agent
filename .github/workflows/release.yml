@@ -38,9 +38,10 @@ env:
   # Ed25519 (packaging/gpg.key): .deb, APT metadata, SHA256SUMS, YUM metadata.
   SIGNING_FINGERPRINT: AAE3B3B1258CAAB0ED1AE1C3697D46A632CB9283
   # RSA (packaging/gpg-rsa.key): .rpm and YUM metadata; EL8's rpm 4.14 can't read Ed25519
-  # (D-38, D-40). A placeholder until the owner adds the key: check-keys.sh refuses to sign
-  # while this isn't the fingerprint of packaging/gpg-rsa.key.
-  RPM_RSA_FINGERPRINT: SET-TO-THE-RSA-KEY-FINGERPRINT
+  # (D-38, D-40). RSA 4096, sign+certify primary, no subkey, expires 2029-11-28.
+  # check-keys.sh refuses to sign unless packaging/gpg-rsa.key is a real key with this
+  # fingerprint (so a placeholder there stops the release).
+  RPM_RSA_FINGERPRINT: 727B68E4EF8626940BD8FEE1802A663003677AAB
 
 jobs:
   build:

@@ -46,7 +46,14 @@ check() {
 		short="$(printf '%s\n' "$cols" | awk -F: '($1 == "pub" || $1 == "sub") && $3 < 3072 { print $1 " " $3 " bits" }')"
 		[ -z "$short" ] || { echo "packaging/$1: $short; use RSA 3072 bits or more" >&2; return 1; }
 	fi
-	echo "packaging/$1 is $2"
+	# Signatures made close to a key's expiry stop verifying soon after (D-40: extend or
+	# rotate in time). Field 7 is the expiry, in seconds since the epoch.
+	soon="$(printf '%s\n' "$cols" | awk -F: -v limit="$(($(date +%s) + 30 * 86400))" \
+		'($1 == "pub" || $1 == "sub") && $7 != "" && $7 < limit { print $1 " " $5 }')"
+	[ -z "$soon" ] || { echo "packaging/$1: $soon expires within 30 days or has expired; extend or rotate it first" >&2; return 1; }
+	until="$(printf '%s\n' "$cols" | awk -F: '$1 == "pub" { print $7 }')"
+	[ -z "$until" ] && until=never || until="$(date -u -d "@$until" +%Y-%m-%d)"
+	echo "packaging/$1 is $2 (primary expires $until)"
 }
 
 check gpg.key "$SIGNING_FINGERPRINT" SIGNING_FINGERPRINT 22

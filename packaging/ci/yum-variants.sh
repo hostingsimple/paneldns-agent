@@ -43,6 +43,8 @@ resign_metadata unsigned-rpm
 
 variant attacker-rpm
 # shellcheck disable=SC2046
+rpmsign --delsign $(rpms attacker-rpm) >/dev/null
+# shellcheck disable=SC2046
 rpmsign --define "_gpg_name $attacker" --define "_gpg_path $GNUPGHOME" \
 	--define "_gpg_sign_cmd_extra_args --batch --pinentry-mode loopback" \
 	--addsign $(rpms attacker-rpm) >/dev/null
