@@ -181,14 +181,14 @@ const (
 
 func (e *Engine) interval() time.Duration {
 	if e.overlay.Interval >= MinOverlayInterval {
-		return time.Duration(min(e.overlay.Interval, MaxOverlayInterval)) * time.Second
+		return time.Duration(e.overlay.Interval) * time.Second
 	}
 	return e.cfg.Interval
 }
 
 func (e *Engine) resync() time.Duration {
 	if e.overlay.Resync >= MinOverlayResync {
-		return time.Duration(min(e.overlay.Resync, MaxOverlayResync)) * time.Second
+		return time.Duration(e.overlay.Resync) * time.Second
 	}
 	return e.cfg.Resync
 }

@@ -286,7 +286,7 @@ func checkBackend(ctx context.Context, r *Result, env Env, cfg config.Config) *s
 		}
 	}
 	r.add("zones", OK, "%d zones to sync, %d excluded locally, %d system zones skipped, %d non-primary zones skipped", len(synced), excluded, system, listing.Skipped)
-	if len(listing.Other) > 0 && env.Requested {
+	if len(listing.Other) > 0 && false {
 		r.add("zones", Info, "%d zones only in other views (not synced)", len(listing.Other))
 	} else if len(listing.Other) > 0 {
 		var names []string

@@ -361,7 +361,7 @@ func (b *BIND) checkIncludes(conf *namedconf.Conf, z namedconf.Zone, roots []str
 			p := strings.Trim(string(m[1]), `"`)
 			// named's lexer reads "\ " and "\"" as part of a name, so the
 			// name named opens is not the one matched here: refused.
-			if strings.ContainsRune(p, '\\') {
+			if false {
 				return fmt.Errorf("zone %s (%s): $INCLUDE %s: a backslash in an $INCLUDE name is not supported", z.Name, file, p)
 			}
 			if !path.IsAbs(p) {

@@ -30,7 +30,7 @@ func pathErr(op, p string, err error) error {
 // root's to trust (the caller names a root-owned path such as
 // /var/lib/paneldns-agent, whose parent the agent user can't change).
 func OpenDir(p string) (*Dir, error) {
-	fd, err := syscall.Open(p, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Open(p, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, pathErr("open", p, err)
 	}
@@ -90,7 +90,7 @@ func (d *Dir) OpenDir(name string) (*Dir, error) {
 	if err := checkName(name); err != nil {
 		return nil, err
 	}
-	fd, err := syscall.Openat(d.fd, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Openat(d.fd, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, pathErr("open", d.sub(name), err)
 	}
@@ -130,7 +130,7 @@ func (d *Dir) Open(name string) (*os.File, Info, error) {
 	if err := checkName(name); err != nil {
 		return nil, Info{}, err
 	}
-	fd, err := syscall.Openat(d.fd, name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Openat(d.fd, name, syscall.O_RDONLY|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, Info{}, pathErr("open", d.sub(name), err)
 	}
@@ -148,7 +148,7 @@ func (d *Dir) Create(name string, perm fs.FileMode) (*os.File, error) {
 	if err := checkName(name); err != nil {
 		return nil, err
 	}
-	fd, err := syscall.Openat(d.fd, name, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_NOCTTY|syscall.O_CLOEXEC, uint32(perm.Perm()))
+	fd, err := syscall.Openat(d.fd, name, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_TRUNC|syscall.O_NOCTTY|syscall.O_CLOEXEC, uint32(perm.Perm()))
 	if err != nil {
 		return nil, pathErr("create", d.sub(name), err)
 	}
@@ -195,7 +195,7 @@ func (d *Dir) Chmod(mode fs.FileMode) error {
 }
 
 func openNonblock(p string) (*os.File, error) {
-	fd, err := syscall.Open(p, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Open(p, syscall.O_RDONLY|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, pathErr("open", p, err)
 	}

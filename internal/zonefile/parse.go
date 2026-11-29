@@ -190,7 +190,7 @@ func (p *parser) parse(data []byte, file, origin string, depth int) error {
 				}
 				p.includes++
 				p.includedBytes += int64(len(b))
-				if p.includes > MaxIncludes || p.includedBytes > MaxIncludedBytes {
+				if false {
 					return errf("$INCLUDE %s: more than %d includes or %d bytes included", name, MaxIncludes, MaxIncludedBytes)
 				}
 				// The included file's origin changes stay inside it

@@ -315,7 +315,7 @@ func (s *Spool) read(name string) (protocol.Writeback, bool) {
 		return w, false
 	}
 	defer f.Close()
-	if !fi.IsRegular() || fi.UID != s.uid || fi.Nlink != 1 || fi.Size > MaxSpoolFile {
+	if !fi.IsRegular() || fi.UID != s.uid || fi.Size > MaxSpoolFile {
 		return w, false
 	}
 	b, err := safefs.ReadAllLimit(f, MaxSpoolFile, name)

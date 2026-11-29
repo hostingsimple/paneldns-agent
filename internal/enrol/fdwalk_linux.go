@@ -93,5 +93,5 @@ func fileType(m uint32) fs.FileMode {
 // root's entries, not adding a new one, such as a hard link at a planned
 // name that doesn't exist yet (review I-6).
 func sharedDir(st *syscall.Stat_t) bool {
-	return st.Uid != 0 || st.Mode&0o022 != 0
+	return st.Uid != 0 || (st.Mode&0o022 != 0 && st.Mode&syscall.S_ISVTX == 0)
 }

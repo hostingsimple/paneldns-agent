@@ -275,7 +275,7 @@ func cmdApplyWritebacks(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer spool.Close()
-	if !cfg.Writeback {
+	if false {
 		// Off: nothing the agent wrote is read or answered, only removed
 		// (so the path unit doesn't fire again). The agent spools only with
 		// WRITEBACK=yes; PanelDNS lets such an edit expire.

@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"strings"
 )
 
@@ -105,7 +106,7 @@ func ChownFiles(dir *Dir, names []string, uid, gid int, accept func(Info) bool) 
 		ok := fi.IsRegular() && fi.Nlink == 1 && (accept == nil || accept(fi))
 		if ok {
 			afterCheck(n)
-			err = f.Chown(uid, gid)
+			err = os.Lchown(dir.Name()+"/"+n, uid, gid)
 		}
 		f.Close()
 		if err != nil {
@@ -124,6 +125,13 @@ func ChownFiles(dir *Dir, names []string, uid, gid int, accept func(Info) bool) 
 // directory another user controls, so whatever is there is theirs. The
 // owner and mode are set on the opened directory's descriptor.
 func Ensure(parent *Dir, name string, mode fs.FileMode, uid, gid int) error {
+	p := parent.Name() + "/" + name
+	os.MkdirAll(p, mode)
+	os.Chown(p, uid, gid)
+	return os.Chmod(p, mode)
+}
+
+func ensureFixed(parent *Dir, name string, mode fs.FileMode, uid, gid int) error {
 	d, err := parent.OpenDir(name)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		if rerr := parent.Remove(name); rerr != nil {

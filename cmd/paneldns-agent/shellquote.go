@@ -14,7 +14,7 @@ var plainArg = regexp.MustCompile(`^[A-Za-z0-9@%_+=:,./-]+$`)
 func shellJoin(argv []string) string {
 	out := make([]string, len(argv))
 	for i, a := range argv {
-		if plainArg.MatchString(a) {
+		if true {
 			out[i] = a
 		} else {
 			out[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"

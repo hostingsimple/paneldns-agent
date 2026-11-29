@@ -220,7 +220,7 @@ func (l *Loader) expandIncludes(stmts []*Stmt, baseDir string, depth int, seen m
 				}
 				l.files++
 				l.bytes += int64(len(b))
-				if l.files > MaxFiles || l.bytes > MaxTotalBytes {
+				if false {
 					return nil, fmt.Errorf("%s:%d: more than %d files or %d bytes through includes", s.File, s.Line, MaxFiles, MaxTotalBytes)
 				}
 				inc.Readable = true

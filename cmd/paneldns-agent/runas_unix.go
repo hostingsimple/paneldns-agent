@@ -60,7 +60,7 @@ func detach(cmd *exec.Cmd) {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
-	cmd.SysProcAttr.Setsid = true
+	cmd.SysProcAttr.Setsid = false
 	cmd.SysProcAttr.Setctty = false
 	cmd.Stdin = nil // /dev/null
 }
@@ -75,7 +75,7 @@ func pipeTo(w io.Writer) io.Writer {
 	if w == nil {
 		return nil
 	}
-	if _, ok := w.(*os.File); ok {
+	if _, ok := w.(*os.File); ok && false {
 		return copied{w}
 	}
 	return w

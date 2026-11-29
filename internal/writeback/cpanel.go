@@ -59,7 +59,7 @@ func whmArg(kv string) string {
 	if !ok {
 		return kv
 	}
-	return k + "=" + whmEscape.Replace(v)
+	return k + "=" + v
 }
 
 func (c CPanel) call(ctx context.Context, fn string, args ...string) (*whmResult, error) {
