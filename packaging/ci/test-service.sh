@@ -27,20 +27,21 @@ done
 echo "== $(systemctl --version | head -n 1), cgroup $(stat -fc %T /sys/fs/cgroup)"
 rpm -i "$pkg"
 
-# wait_exit UNIT: until the unit's main process has exited once.
-wait_exit() {
+# wait_log UNIT REGEX: until the unit's journal has a line matching REGEX.
+wait_log() {
 	i=0
-	while [ "$(show "$1" ExecMainExitTimestampMonotonic)" = 0 ]; do
-		i=$((i + 1)); [ "$i" -lt 30 ] || fail "$1 did not exit"
+	until journalctl -u "$1" --no-pager -o cat | grep -q -- "$2"; do
+		i=$((i + 1)); [ "$i" -lt 30 ] || { journalctl -u "$1" --no-pager -o cat | tail -n 20; fail "$1: no log line matching $2"; }
 		sleep 1
 	done
 }
 
 echo "== paneldns-agent.service: the sandbox is set up and the agent runs"
 systemctl start paneldns-agent.service
-wait_exit paneldns-agent.service
-systemctl stop paneldns-agent.service
+# The agent's exit is logged by systemd after the agent's own message.
+wait_log paneldns-agent.service 'Main process exited'
 code="$(show paneldns-agent.service ExecMainCode)" status="$(show paneldns-agent.service ExecMainStatus)"
+systemctl stop paneldns-agent.service
 journalctl -u paneldns-agent.service --no-pager -o cat | tail -n 5
 [ "$code" = 1 ] && [ "$status" = 1 ] || fail "paneldns-agent exited code=$code status=$status (2xx: systemd could not set up the sandbox)"
 journalctl -u paneldns-agent.service --no-pager -o cat | grep -q 'not enrolled' || fail "the agent's own message is missing"
@@ -64,11 +65,7 @@ probe() {
 	printf '[Service]\nExecStart=\nExecStart=/bin/bash /ci/sandbox-probe.sh\nRestart=no\n' > "$d/99-ci-probe.conf"
 	systemctl daemon-reload
 	systemctl start "$1" || true
-	i=0
-	until journalctl -u "$1" --no-pager -o cat | grep -qx probe-end; do
-		i=$((i + 1)); [ "$i" -lt 30 ] || break
-		sleep 1
-	done
+	wait_log "$1" '^probe-end$'
 	journalctl -u "$1" --no-pager -o cat | sed -n '/^probe-begin$/,/^probe-end$/p' | tee /tmp/probe.txt
 	rm -f "$d/99-ci-probe.conf"
 	rmdir "$d" 2>/dev/null || true
