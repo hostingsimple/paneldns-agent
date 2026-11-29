@@ -122,8 +122,17 @@ nfpms:
       postremove: packaging/scripts/postremove.sh
     overrides:
       rpm:
-        # useradd/groupadd for the preinstall script.
-        dependencies: [shadow-utils]
+        # An override replaces the list above, so acl is named again here
+        # (up to 0.1.8 the rpm didn't require it, D-32, D-38).
+        # shadow-utils: useradd/groupadd for the preinstall script.
+        # systemd >= 239: the units' sandbox needs it (RHEL 8 or later).
+        # systemd 219 (RHEL 7) ignores ProtectSystem=strict, IPAddressDeny=
+        # and most of the rest, and its unknown system call group leaves
+        # the agent unable to run, so the rpm refuses to install there (D-38).
+        dependencies:
+          - acl
+          - shadow-utils
+          - systemd >= 239
     rpm:
       group: System Environment/Daemons
       summary: PanelDNS agent for Panel Sync
