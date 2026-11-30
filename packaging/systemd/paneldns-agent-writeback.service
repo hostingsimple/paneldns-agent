@@ -11,12 +11,22 @@
 # vector and no shell, and writes the result for the agent to report. At
 # most 50 edits a start.
 #
-# whmapi1 rewrites cPanel's zone files and named's configuration and asks
-# cPanel to reload named, so the filesystem can't be made read-only here;
-# what it may run is limited instead: one program, by absolute path, with
-# arguments the helper built from checked values. It also keeps its own
-# record of the edit ids it made and today's counts, and refuses a replayed
-# id or an edit over the caps whatever the agent spooled.
+# What it may run is limited: one program, by absolute path, with
+# arguments the helper built from checked and percent-encoded values. It
+# keeps its own record of the edit ids it made and today's counts, and
+# refuses a replayed id or an edit over the caps whatever the agent spooled.
+# The zone it re-reads for the conflict check is read by the agent user in
+# the agent service's own sandbox (paneldns-agent read-zone, started with
+# systemd-run), never by root (D-44).
+#
+# The sandbox is what whmapi1 was measured to need on cPanel & WHM 11.138
+# (strace of this unit, D-42): whmapi1 hands the edit to cPanel's dnsadmin
+# service over its socket (/var/cpanel/dnsadmin/sock), and dnsadmin, a
+# service of its own, rewrites the zone file and reloads the nameserver. So
+# the file system is read-only here but for the agent's state directory
+# (the spool) and this unit's own StateDirectory=; the capabilities are
+# those the helper needs to take the agent user's spool and leave results
+# it owns.
 
 [Unit]
 Description=PanelDNS agent: make portal edits in cPanel
@@ -37,18 +47,42 @@ UMask=0077
 # put a link at the name.
 StateDirectory=paneldns-agent-writeback
 StateDirectoryMode=0700
+# Measured (D-42): the helper writes the spool (the agent's state
+# directory) and this unit's StateDirectory=; whmapi1 itself writes nothing
+# it needs (only cPanel's API call counter, which it skips when it can't).
+# accounts/ is the accounts helper's (D-41), not this one's.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/paneldns-agent
+ReadOnlyPaths=-/var/lib/paneldns-agent/accounts
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectHome=yes
-# whmapi1 talks to cPanel's own services on this server only.
+# Root's access to the agent user's spool (its 0700 directories: list, read,
+# remove, create) and giving the results to it. Nothing else: whmapi1 runs
+# as root on root's files and talks to dnsadmin and systemd over sockets.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN
+AmbientCapabilities=
+# whmapi1 talks to cPanel's own services on this server only: dnsadmin and
+# systemd over AF_UNIX (systemd-run for the agent's zone read too); it opens
+# an AF_INET socket it doesn't connect, so AF_INET stays, limited to
+# localhost.
 IPAddressDeny=any
 IPAddressAllow=localhost
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-LockPersonality=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
 RestrictRealtime=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
+ProtectControlGroups=yes
 ProtectClock=yes
+ProtectHostname=yes
+MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 MemoryMax=512M
 TasksMax=64
 Nice=10

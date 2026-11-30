@@ -321,6 +321,16 @@ func TestRootHelperUnitsOnSystemd239(t *testing.T) {
 	for k, v := range map[string]string{
 		"User": "root", "ExecStart": "/usr/bin/paneldns-agent apply-writebacks", "NoNewPrivileges": "yes",
 		"IPAddressDeny": "any", "IPAddressAllow": "localhost",
+		// D-42's measurement on cPanel & WHM 11.138: whmapi1 hands the edit to
+		// dnsadmin over its socket and writes nothing it needs, so the file
+		// system is read-only but for the spool, and the helper keeps only
+		// what taking the agent's spool and leaving its results needs.
+		"ProtectSystem": "strict", "ReadWritePaths": "/var/lib/paneldns-agent",
+		"ReadOnlyPaths": "-/var/lib/paneldns-agent/accounts",
+		"CapabilityBoundingSet": "CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN", "AmbientCapabilities": "",
+		"PrivateTmp": "yes", "PrivateDevices": "yes", "ProtectHome": "yes",
+		"RestrictAddressFamilies": "AF_UNIX AF_INET AF_INET6", "SystemCallFilter": "@system-service",
+		"RestrictSUIDSGID": "yes", "RestrictNamespaces": "yes", "MemoryDenyWriteExecute": "yes",
 	} {
 		if len(wb[k]) != 1 || wb[k][0] != v {
 			t.Errorf("writeback: %s=%q, want %q", k, wb[k], v)

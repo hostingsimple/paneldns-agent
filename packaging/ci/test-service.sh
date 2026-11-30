@@ -258,6 +258,14 @@ echo "== the write-back helper's sandbox"
 systemctl reset-failed paneldns-agent-writeback.service 2>/dev/null || true
 probe paneldns-agent-writeback.service
 want 'user root' "apply-writebacks not running as root"
+# D-42: measured on cPanel, whmapi1 needs no writable /etc or /usr; the helper keeps
+# CAP_CHOWN, CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH for the agent's spool.
+want 'CapBnd 0000000000000007' "write-back helper's capability bounding set is not CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH"
+want 'NoNewPrivs 1' "write-back helper: NoNewPrivileges not applied"
+want 'write /etc denied' "write-back helper: /etc writable (ProtectSystem=strict not applied)"
+want 'write /usr denied' "write-back helper: /usr writable"
+want 'write state ok' "write-back helper can't write the spool"
+want 'write accounts denied' "write-back helper can write the accounts helper's directory"
 # whmapi1 talks to cPanel's services on this server: loopback is allowed (a closed
 # port refuses at once), everything else is denied (D-36).
 want 'tcp 127.0.0.1:9 refused' "loopback not reachable for whmapi1 (IPAddressAllow=localhost not applied)"
