@@ -21,6 +21,21 @@ Hardening from a second review of the root helpers.
   enrol's self-check show control characters from their agent-user child (C0 but tab and
   newline, DEL, C1, and bytes that aren't UTF-8) as `?`, so zone names, file errors and reasons
   PanelDNS sent can't carry terminal escape sequences into the admin's terminal.
+- **That child runs inside the agent service's sandbox.** `--check` run as root and enrol's
+  self-check start it with `systemd-run` as a transient unit with every sandbox setting of
+  `paneldns-agent.service` and its drop-ins (address deny list, read-only system, no new
+  privileges), instead of as a plain process of the agent's uid. Without `systemd-run` or the unit,
+  `--check` as root says so and doesn't run the check; it never runs it unsandboxed.
+- **The write-back helper keeps its own record of the edits it made.** The replay check and the
+  daily caps (200 edits a zone, 2,000 a server) are now also enforced by `apply-writebacks`
+  itself, from `/var/lib/paneldns-agent-writeback` (its unit's `StateDirectory=`, root 0700),
+  whatever the agent spooled; an edit is recorded before `whmapi1` runs. An unreadable record stops
+  the helper. Every edit must carry an expiry no more than seven days ahead (`expires_at` 0 is
+  refused), on the agent and in the helper. Purging the package removes the directory.
+- **Root never waits for ever on the sequence lock**: it waits at most 30 seconds, then fails with
+  a message.
+- **`prepare-state` never adopts an `accounts/` the agent user made**: such a directory is moved
+  aside with whatever is in it, and a new one made.
 
 ## [0.1.11] - 2026-11-29
 

@@ -633,9 +633,12 @@ back to the agent user when an older root run left them owned by root, but only 
 directory the agent user owns, and only for regular files with one link that root owns, because
 `--state-dir` is whatever the admin typed. The directory itself is never changed. If the
 `paneldns-agent` user doesn't exist, `--check` warns and runs as root as before; a re-run that
-can't start is an error, never a silent root run.
+can't start is an error, never a silent root run. Since the second review the re-run is a
+transient unit with the service's own sandbox (systemd-run, D-42); where that can't be set up,
+`--check` as root refuses instead of running the check unsandboxed.
 
-**Residual risk.** None known: the re-run has less privilege than the caller.
+**Residual risk.** None known: the re-run has less privilege than the caller, and the same
+sandbox as the service.
 
 ## D-35 Self-check reports uploaded to PanelDNS (7.7)
 
@@ -1210,14 +1213,32 @@ replaces D-41's view that the write-back spool needed nothing more.
   with `WRITEBACK=yes`, so this happens only when the switch was turned off with edits queued;
   PanelDNS lets those edits expire. The path unit is enabled by the admin together with
   `WRITEBACK=yes` (INSTALL.md); enrol doesn't enable it.
+- **The write-back helper keeps its own record** (second review, the first review's L-2). The
+  replay check and the daily caps (200 a zone, 2,000 a server) were only in the agent's
+  `writeback-applied.json`, which the agent user can rewrite, and the agent decides what it
+  spools. The helper now keeps them in `/var/lib/paneldns-agent-writeback/applied.json`, its
+  unit's `StateDirectory=` (root 0700, under root's `/var/lib`, so no link can be planted at the
+  name; made 0700 by a run by hand, and refused unless root's, 0700 and not a link): the ids it
+  admitted, each kept until its edit expires, and today's counts. An edit that passed every other
+  check is refused as `replayed` when its id is there, or `cap` over a cap; otherwise it is
+  recorded and saved before whmapi1 runs, so a crash part-way never makes it twice. An unreadable
+  or damaged record stops the helper (no edit made, the spool left as it is) rather than
+  forgetting. Every edit must carry an expiry (PROTOCOL 4.10 always has one) no more than seven
+  days ahead (`MaxLifetime`): `expires_at` 0 or further ahead is refused as `invalid`, on the agent
+  and in the helper, which also bounds how long ids are kept. The package's purge removes the
+  directory.
 - **Enrol** gives the state directory and the files it wrote to the agent user through
   `safefs.ChownFiles`: each file is opened without following, checked to be regular with one
   link, and chowned on its descriptor, so a hard link renamed into place after the check isn't
   what gets chowned. `--check` as root repairs `sequence.json` and `.lock` the same way. The
-  sequence lock is opened `O_NOFOLLOW|O_NONBLOCK` and must be a regular file.
+  sequence lock is opened `O_NOFOLLOW|O_NONBLOCK` and must be a regular file, and is waited for
+  at most 30 seconds (`LOCK_NB`, tried every 50 ms), then refused with a message: the agent user
+  can hold it as long as it likes, and enrol must not hang on it (second review).
 - **The package** makes `accounts/` with `paneldns-agent prepare-state` (root, from
   postinstall) instead of `install -d`, which follows a link: a link or a file at the name is
-  removed, the directory made, and its owner and mode set on its descriptor.
+  removed, the directory made, and its owner and mode set on its descriptor. A directory there
+  that root doesn't own (the agent user made it first) is moved aside as `accounts.replaced-*`,
+  with whatever was put in it, and a new one made: never adopted with its contents (second review).
 - **The accounts helper** (`export-accounts`, D-37) opens the state directory and `accounts/`
   the same way (second review, 2026-11-30: it still checked `accounts/` by name and then created,
   renamed, removed and chmodded by path, so the agent user, renaming `accounts/` and a link to
@@ -1248,6 +1269,20 @@ replaces D-41's view that the write-back spool needed nothing more.
   controlling terminal it could push input into it. What such a child prints reaches the root
   shell with its control characters shown as `?` (C0 but tab and newline, DEL, C1, and bytes that
   aren't UTF-8), so it can't send the terminal escape sequences either (second review).
+- **And they run inside the agent service's sandbox** (second review). Started directly, the
+  child was a process of the agent's uid without the unit's limits (no address deny list, a
+  writable file system, setuid programs allowed), which the agent user could take over through
+  `/proc/PID/mem` where ptrace isn't restricted (`kernel.yama.ptrace_scope=0`, the EL and Debian
+  default). It is now a transient unit: `systemd-run --wait --pipe --collect` with every sandbox
+  setting of `paneldns-agent.service` and its drop-ins, read from `systemctl cat` in the order
+  systemd applies them (`ExecStart=`, `Restart=`, `StateDirectory=` and other non-sandbox
+  settings are not passed). Settings older systemd doesn't know (`ProtectHostname` before 242,
+  `ProtectKernelLogs` 244, `ProtectClock` 245, `ProtectProc` and `ProcSubset` 247) are left out
+  there, as the service itself goes without them, since systemd-run refuses an unknown property.
+  Without systemd-run, without the unit, or with a unit that lacks `User=paneldns-agent`,
+  `NoNewPrivileges=yes`, `ProtectSystem=` or `IPAddressDeny=`, the child is not started and
+  `--check` says why; it never runs unsandboxed. Only a server without the agent user at all runs
+  the check as root, as before (D-34).
 - **RHEL-family repository key** (D-40). `install.sh` writes the `.repo` itself and keeps the
   verified RSA key in `/etc/pki/rpm-gpg/RPM-GPG-KEY-paneldns`; `gpgkey=` names that file, in
   `install.sh` and in the published `paneldns.repo`. dnf imports the keys `gpgkey=` names on its
