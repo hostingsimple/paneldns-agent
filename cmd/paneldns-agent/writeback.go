@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -27,8 +26,7 @@ import (
 
 // Seams for tests.
 var (
-	panelName   = host.Panel
-	fileUIDFunc = fileUID
+	panelName = host.Panel
 	// runWHMAPI1 runs whmapi1 by its checked absolute path, with a fixed
 	// PATH and no inherited environment, and no shell (D-31, D-36).
 	runWHMAPI1 = func(ctx context.Context, argv []string) ([]byte, error) {
@@ -203,9 +201,11 @@ func cmdExportAccounts(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "paneldns-agent export-accounts:", err)
 		return 1
 	}
-	dir, out := accounts.DirPath(*stateDir), accounts.Path(*stateDir)
+	// D-42: the agent user owns the state directory, so the export's
+	// directory is opened and checked by descriptor and nothing in it is
+	// used by path (accounts.Export, accounts.RemoveExport).
 	if !cfg.AccountEmails {
-		if err := os.Remove(out); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := accounts.RemoveExport(*stateDir, rootUID); err != nil {
 			fmt.Fprintln(stderr, "paneldns-agent export-accounts:", err)
 			return 1
 		}
@@ -231,11 +231,7 @@ func cmdExportAccounts(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "paneldns-agent export-accounts:", err)
 		return 1
 	}
-	if err := accounts.PrepareDir(dir, gid, fileUIDFunc); err != nil {
-		fmt.Fprintln(stderr, "paneldns-agent export-accounts:", err)
-		return 1
-	}
-	if err := accounts.Write(out, m, gid); err != nil {
+	if err := accounts.Export(*stateDir, m, gid, rootUID); err != nil {
 		fmt.Fprintln(stderr, "paneldns-agent export-accounts:", err)
 		return 1
 	}
@@ -250,6 +246,7 @@ func cmdApplyWritebacks(args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("apply-writebacks", stderr)
 	configPath := fs.String("config", config.DefaultPath, "config file")
 	stateDir := fs.String("state-dir", config.StateDir, "state directory")
+	helperDir := fs.String("helper-state-dir", writeback.HelperStateDir, "the helper's own record (root 0700): ids it made and today's counts")
 	if fs.Parse(args) != nil {
 		return 2
 	}
@@ -287,6 +284,14 @@ func cmdApplyWritebacks(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "apply-writebacks: WRITEBACK is off in %s; %d spooled edits removed unread\n", *configPath, d)
 		return 0
 	}
+	// The helper's own replay set and caps, in a directory only root can
+	// write: the agent's record of them is the agent's to rewrite (review
+	// L-2). Unreadable: no edit is made, and the spool is left as it is.
+	record, err := writeback.OpenHelperStore(*helperDir, rootUID)
+	if err != nil {
+		fmt.Fprintln(stderr, "paneldns-agent apply-writebacks:", err)
+		return 1
+	}
 	edits, err := spool.Edits()
 	if err != nil {
 		fmt.Fprintln(stderr, "paneldns-agent apply-writebacks:", err)
@@ -319,7 +324,7 @@ func cmdApplyWritebacks(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "paneldns-agent apply-writebacks: edit", w.ID, ": no valid nonce; removed")
 			continue
 		}
-		res := writeback.ApplyOne(ctx, w, owners, zoneReader(src), applier, time.Now())
+		res := writeback.ApplyOne(ctx, w, owners, zoneReader(src), applier, time.Now(), record.Admit)
 		writeback.Audit(log, res, &w)
 		if err := spool.WriteResult(res); err != nil {
 			fmt.Fprintln(stderr, "paneldns-agent apply-writebacks: result of edit", w.ID, ":", err)

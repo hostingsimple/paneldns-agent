@@ -98,7 +98,14 @@ contents | grep -q '/usr/share/doc/paneldns-agent/NOTICE$' || fail "NOTICE not i
 if /usr/bin/paneldns-agent --check > /tmp/check.txt 2>&1; then
 	fail "--check passed on a server that is not enrolled"
 fi
-grep -q "not enrolled" /tmp/check.txt || { cat /tmp/check.txt; fail "--check output"; }
+# As root the check's agent-user child runs only inside the agent service's sandbox
+# (systemd-run). This install test runs in a plain container without systemd, so there
+# it must refuse instead of running unsandboxed; test-service.sh covers the real path.
+if command -v systemd-run >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+	grep -q "not enrolled" /tmp/check.txt || { cat /tmp/check.txt; fail "--check output"; }
+else
+	grep -q "sandbox is not available" /tmp/check.txt || { cat /tmp/check.txt; fail "--check without systemd must refuse"; }
+fi
 grep -q "running --check as paneldns-agent" /tmp/check.txt || { cat /tmp/check.txt; fail "--check as root did not re-run as paneldns-agent"; }
 
 echo "== --check as root gives back state files an older root --check left owned by root (t105)"

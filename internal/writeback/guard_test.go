@@ -58,7 +58,7 @@ func TestPowerDNSReplaceRefusedByGuard(t *testing.T) {
 		t.Fatal("the PATCH reached the server")
 	}
 	// The same edit through every check is reported failed, never applied.
-	res := ApplyOne(context.Background(), w, fakeOwners{"mapped.example": "alice"}, a.Read, a, time.Now())
+	res := ApplyOne(context.Background(), w, fakeOwners{"mapped.example": "alice"}, a.Read, a, time.Now(), nil)
 	if res.Status != protocol.WritebackFailed || hits.Load() != 0 {
 		t.Fatalf("result %+v, %d requests", res, hits.Load())
 	}

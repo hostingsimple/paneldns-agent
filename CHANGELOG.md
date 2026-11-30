@@ -4,7 +4,38 @@ All notable changes to this project are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.12] - 2026-11-30
+
+Hardening from a second review of the root helpers.
+
+### Security
+
+- **The accounts helper writes its export by descriptor (D-42).** `export-accounts` now opens the
+  state directory and `accounts/` without following links, checks `accounts/` on its descriptor
+  (a directory root owns that nobody else can write), and creates, renames and (with
+  `ACCOUNT_EMAILS=no`) removes the export relative to it, as the write-back helper already does.
+  A link the agent user puts at `accounts/` while the helper runs, including one swapped in
+  after the check, is never followed; a missing `accounts/` made by a run by hand gets its group
+  and mode only while it is still the directory root made.
+- **What the agent-user child prints to a root shell is filtered.** `--check` run as root and
+  enrol's self-check show control characters from their agent-user child (C0 but tab and
+  newline, DEL, C1, and bytes that aren't UTF-8) as `?`, so zone names, file errors and reasons
+  PanelDNS sent can't carry terminal escape sequences into the admin's terminal.
+- **That child runs inside the agent service's sandbox.** `--check` run as root and enrol's
+  self-check start it with `systemd-run` as a transient unit with every sandbox setting of
+  `paneldns-agent.service` and its drop-ins (address deny list, read-only system, no new
+  privileges), instead of as a plain process of the agent's uid. Without `systemd-run` or the unit,
+  `--check` as root says so and doesn't run the check; it never runs it unsandboxed.
+- **The write-back helper keeps its own record of the edits it made.** The replay check and the
+  daily caps (200 edits a zone, 2,000 a server) are now also enforced by `apply-writebacks`
+  itself, from `/var/lib/paneldns-agent-writeback` (its unit's `StateDirectory=`, root 0700),
+  whatever the agent spooled; an edit is recorded before `whmapi1` runs. An unreadable record stops
+  the helper. Every edit must carry an expiry no more than seven days ahead (`expires_at` 0 is
+  refused), on the agent and in the helper. Purging the package removes the directory.
+- **Root never waits for ever on the sequence lock**: it waits at most 30 seconds, then fails with
+  a message.
+- **`prepare-state` never adopts an `accounts/` the agent user made**: such a directory is moved
+  aside with whatever is in it, and a new one made.
 
 ## [0.1.11] - 2026-11-29
 

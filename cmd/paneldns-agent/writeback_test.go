@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -29,12 +28,20 @@ func rootSeams(t *testing.T, panel string) {
 	lookupAgentIDs = func() (int, int, error) { return -1, -1, nil }
 }
 
-// rootDirs makes every file look root's to export-accounts (fileUIDFunc).
-func rootDirs(t *testing.T) {
+// rootDirs makes export-accounts take the test user's files for root's
+// (rootUID), or, with foreign, for another user's. The export is written by
+// descriptor (D-42), which only Linux has.
+func rootDirs(t *testing.T, foreign bool) {
 	t.Helper()
-	old := fileUIDFunc
-	fileUIDFunc = func(fs.FileInfo) int { return 0 }
-	t.Cleanup(func() { fileUIDFunc = old })
+	if runtime.GOOS != "linux" {
+		t.Skip("export-accounts runs on Linux only")
+	}
+	old := rootUID
+	rootUID = os.Getuid()
+	if foreign {
+		rootUID++
+	}
+	t.Cleanup(func() { rootUID = old })
 }
 
 // TestExportAccounts: only with ACCOUNT_EMAILS=yes, only the address, to
@@ -42,7 +49,7 @@ func rootDirs(t *testing.T) {
 // the export (D-37).
 func TestExportAccounts(t *testing.T) {
 	rootSeams(t, host.PanelCPanel)
-	rootDirs(t)
+	rootDirs(t, false)
 	dir := t.TempDir()
 	users := t.TempDir()
 	old := accounts.CPanelUsersDir
@@ -82,9 +89,7 @@ func TestExportAccounts(t *testing.T) {
 // owns the state directory around it) is never written to (D-41).
 func TestExportAccountsRefusesForeignDir(t *testing.T) {
 	rootSeams(t, host.PanelNone)
-	old := fileUIDFunc
-	fileUIDFunc = func(fs.FileInfo) int { return 1000 }
-	t.Cleanup(func() { fileUIDFunc = old })
+	rootDirs(t, true)
 	dir := t.TempDir()
 	os.Mkdir(accounts.DirPath(dir), 0o750)
 	conf := filepath.Join(dir, "paneldns-agent.conf")
@@ -158,6 +163,7 @@ func TestApplyWritebacksRefusesWhenOff(t *testing.T) {
 		t.Skip("the root helper runs on Linux only")
 	}
 	rootSeams(t, host.PanelCPanel)
+	rootDirs(t, false)
 	lookupAgentIDs = func() (int, int, error) { return os.Getuid(), os.Getgid(), nil }
 	called := false
 	runWHMAPI1 = func(context.Context, []string) ([]byte, error) { called = true; return nil, nil }
@@ -169,7 +175,7 @@ func TestApplyWritebacksRefusesWhenOff(t *testing.T) {
 	writeback.SpoolApplier{StateDir: dir}.Apply(context.Background(), w)
 
 	var out bytes.Buffer
-	if code := realMain([]string{"apply-writebacks", "--config", conf, "--state-dir", dir}, &out, &out); code != 0 {
+	if code := realMain([]string{"apply-writebacks", "--config", conf, "--state-dir", dir, "--helper-state-dir", filepath.Join(dir, "helper")}, &out, &out); code != 0 {
 		t.Fatalf("code %d: %s", code, out.String())
 	}
 	if called {
@@ -193,6 +199,7 @@ func TestApplyWritebacksOn(t *testing.T) {
 		t.Skip("the root helper runs on Linux only")
 	}
 	rootSeams(t, host.PanelCPanel)
+	rootDirs(t, false)
 	lookupAgentIDs = func() (int, int, error) { return os.Getuid(), os.Getgid(), nil }
 	called := false
 	runWHMAPI1 = func(context.Context, []string) ([]byte, error) { called = true; return nil, nil }
@@ -204,7 +211,7 @@ func TestApplyWritebacksOn(t *testing.T) {
 	writeback.SpoolApplier{StateDir: dir}.Apply(context.Background(), w)
 
 	var out bytes.Buffer
-	if code := realMain([]string{"apply-writebacks", "--config", conf, "--state-dir", dir}, &out, &out); code != 0 {
+	if code := realMain([]string{"apply-writebacks", "--config", conf, "--state-dir", dir, "--helper-state-dir", filepath.Join(dir, "helper")}, &out, &out); code != 0 {
 		t.Fatalf("code %d: %s", code, out.String())
 	}
 	if called {
@@ -217,6 +224,63 @@ func TestApplyWritebacksOn(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, writeback.InboxDir, "6.json")); err == nil {
 		t.Fatal("spooled edit kept")
+	}
+}
+
+// TestApplyWritebacksRootRecord (review L-2): the root helper keeps its own
+// record of the ids it made, so an edit the agent spools again (its own
+// record is the agent's to rewrite) is answered "replayed" and whmapi1 runs
+// once; and the unit gives that record a root-only StateDirectory=.
+func TestApplyWritebacksRootRecord(t *testing.T) {
+	rootSeams(t, host.PanelCPanel)
+	rootDirs(t, false)
+	lookupAgentIDs = func() (int, int, error) { return os.Getuid(), os.Getgid(), nil }
+	calls := 0
+	runWHMAPI1 = func(_ context.Context, argv []string) ([]byte, error) {
+		calls++
+		return []byte(`{"metadata":{"result":1}}`), nil
+	}
+	dir := t.TempDir()
+	zones := filepath.ToSlash(filepath.Join(dir, "zones"))
+	os.Mkdir(zones, 0o755)
+	os.WriteFile(zones+"/mapped.example.db", []byte("$TTL 300\n@ IN SOA ns1.mapped.example. h.mapped.example. 1 3600 600 86400 300\n@ IN NS ns1.mapped.example.\n@ IN A 192.0.2.10\n"), 0o644)
+	os.WriteFile(zones+"/named.conf", []byte(`options { directory "`+zones+`"; };
+zone "mapped.example" { type master; file "`+zones+`/mapped.example.db"; };
+`), 0o644)
+	os.WriteFile(zones+"/userdomains", []byte("mapped.example: alice\n"), 0o644)
+	conf := filepath.Join(dir, "paneldns-agent.conf")
+	os.WriteFile(conf, []byte("PANELDNS_URL=https://app.example.com\nZONES_FILE="+zones+"/named.conf\nOWNERS_FILE="+zones+"/userdomains\nWRITEBACK=yes\n"), 0o640)
+	w := protocol.Writeback{ID: 8, Nonce: "0123456789abcdef0123456789abcdef", Zone: "mapped.example", Owner: "alice", Action: "create",
+		Name: "x", Type: "A", New: &protocol.WritebackRecord{Name: "x", Type: "A", Content: "192.0.2.1", TTL: 300},
+		RRSetHash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", ExpiresAt: time.Now().Add(time.Hour).Unix()}
+	helper := filepath.Join(dir, "helper")
+	run := func() protocol.WritebackResult {
+		t.Helper()
+		writeback.SpoolApplier{StateDir: dir}.Apply(context.Background(), w)
+		var out bytes.Buffer
+		if code := realMain([]string{"apply-writebacks", "--config", conf, "--state-dir", dir, "--helper-state-dir", helper}, &out, &out); code != 0 {
+			t.Fatalf("code %d: %s", code, out.String())
+		}
+		b, err := os.ReadFile(filepath.Join(dir, writeback.OutboxDir, "8.json"))
+		var res protocol.WritebackResult
+		if err != nil || json.Unmarshal(b, &res) != nil {
+			t.Fatalf("result %s %v (%s)", b, err, out.String())
+		}
+		os.Remove(filepath.Join(dir, writeback.OutboxDir, "8.json"))
+		return res
+	}
+	if res := run(); res.Status != protocol.WritebackApplied || calls != 1 {
+		t.Fatalf("first: %+v, whmapi1 ran %d times", res, calls)
+	}
+	if res := run(); res.Status != protocol.WritebackFailed || res.Code != writeback.CodeReplayed || calls != 1 {
+		t.Fatalf("spooled again: %+v, whmapi1 ran %d times", res, calls)
+	}
+	wb := unitSettings(t, "paneldns-agent-writeback.service")
+	if got := wb["StateDirectory"]; len(got) != 1 || got[0] != filepath.Base(writeback.HelperStateDir) {
+		t.Errorf("writeback unit: StateDirectory=%q, want %s", got, filepath.Base(writeback.HelperStateDir))
+	}
+	if got := wb["StateDirectoryMode"]; len(got) != 1 || got[0] != "0700" {
+		t.Errorf("writeback unit: StateDirectoryMode=%q, want 0700", got)
 	}
 }
 

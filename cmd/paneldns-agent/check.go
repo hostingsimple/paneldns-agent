@@ -30,7 +30,7 @@ var checkAsAgent = func(stdout, stderr io.Writer, args []string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	fmt.Fprintf(stderr, "running --check as %s, the service's user\n", enrol.User)
+	fmt.Fprintf(stderr, "running --check as %s, the service's user, in the service's sandbox\n", enrol.User)
 	return execAsAgent(stdout, stderr, self, append([]string{"--check"}, args...)...)
 }
 

@@ -37,6 +37,10 @@ const (
 	MinTTL          = 60
 	MaxTTL          = 86400
 	MaxTXT          = 4096
+	// MaxLifetime is how far ahead an edit's expires_at may be. PanelDNS
+	// gives every edit one (PROTOCOL 4.10); the root helper remembers
+	// applied ids until they expire, so the bound also bounds what it keeps.
+	MaxLifetime = 7 * 24 * time.Hour
 )
 
 // Failure codes sent with WritebackFailed (PanelDNS knows these).
@@ -91,7 +95,12 @@ func hasControl(s string) bool {
 
 // Check validates an edit before anything is read or written.
 func Check(w protocol.Writeback, now time.Time) *Failure {
-	if w.ExpiresAt > 0 && now.Unix() > w.ExpiresAt {
+	// Every edit expires (PROTOCOL 4.10): one without expires_at, or with
+	// one further ahead than MaxLifetime, is not one PanelDNS sent.
+	if w.ExpiresAt <= 0 || w.ExpiresAt > now.Add(MaxLifetime).Unix() {
+		return fail(CodeInvalid, "the edit has no valid expiry")
+	}
+	if now.Unix() > w.ExpiresAt {
 		return fail(CodeExpired, "the edit expired at %s", time.Unix(w.ExpiresAt, 0).UTC().Format(time.RFC3339))
 	}
 	if w.ID <= 0 || !ValidNonce(w.Nonce) || w.Zone == "" || w.Owner == "" {

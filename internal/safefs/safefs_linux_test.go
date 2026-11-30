@@ -179,3 +179,40 @@ func TestDirNeverFollowsLinks(t *testing.T) {
 		}
 	}
 }
+
+// TestEnsureMovesForeignDirAside (second review): a directory at the name
+// that the wanted owner doesn't own (the agent user made it before the
+// package did) is moved aside with what was planted in it, and a new, empty
+// one made, never adopted with its contents.
+func TestEnsureMovesForeignDirAside(t *testing.T) {
+	parent := t.TempDir()
+	planted := filepath.Join(parent, "accounts", "account-emails.json.tmp")
+	if err := os.MkdirAll(planted, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d, err := OpenDir(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	want := os.Getuid() + 1 // not the test user, who made the directory
+	err = Ensure(d, "accounts", 0o750, want, -1)
+	if os.Getuid() == 0 && err != nil {
+		t.Fatal(err)
+	}
+	// Not root: the new directory can't be given away (EPERM), but it is
+	// already the new one.
+	ents, rerr := os.ReadDir(filepath.Join(parent, "accounts"))
+	if rerr != nil || len(ents) != 0 {
+		t.Fatalf("accounts/ kept what was planted in it: %v %v (Ensure: %v)", ents, rerr, err)
+	}
+	moved, _ := filepath.Glob(filepath.Join(parent, "accounts.replaced-*", "account-emails.json.tmp"))
+	if len(moved) != 1 {
+		t.Fatalf("the old directory wasn't moved aside: %v", moved)
+	}
+	if os.Getuid() == 0 {
+		if fi, err := d.Lstat("accounts"); err != nil || fi.UID != want || fi.Mode.Perm() != 0o750 {
+			t.Fatalf("new accounts/: %+v %v", fi, err)
+		}
+	}
+}

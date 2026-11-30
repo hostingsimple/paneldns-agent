@@ -116,6 +116,8 @@ journalctl -u paneldns-agent-writeback.service --no-pager -o cat | tail -n 3
 [ "$(stat -c %U "$outbox/8.json")" = paneldns-agent ] || fail "result owned by $(stat -c '%U:%G' "$outbox/8.json"), not the agent user"
 as_agent cat "$outbox/8.json" | grep -q '"status":"failed"' || fail "the agent user can't read the result: $(ls -la "$outbox")"
 as_agent rm "$outbox/8.json" || fail "the agent user can't remove the result"
+# The helper's own record of the ids it made and today's counts (review L-2): root's alone.
+[ "$(stat -c '%a %U' /var/lib/paneldns-agent-writeback)" = "700 root" ] || fail "the helper's record directory: $(stat -c '%a %U' /var/lib/paneldns-agent-writeback 2>&1)"
 
 echo "== the helper never writes through a link the agent user planted (D-42)"
 # Root's file, and the agent's links to it at the result's names.
@@ -188,6 +190,16 @@ systemctl start paneldns-agent-accounts.service || fail "the accounts helper fai
 [ "$(as_agent cat "$exp")" = '{"alice":"alice@example.com"}' ] || fail "no export after the link tests"
 
 # probe UNIT: replace ExecStart with /ci/sandbox-probe.sh and print what it reports.
+echo "== --check as root runs its agent-user child in the agent's sandbox (systemd-run, second review)"
+# Not enrolled, so the report fails (exit 1); what matters is that the child ran at all: a
+# sandbox setting systemd-run refuses on this systemd would stop it before the report.
+rc=0
+paneldns-agent --check >/tmp/check.txt 2>&1 || rc=$?
+tail -n 5 /tmp/check.txt
+[ "$rc" -le 1 ] || fail "--check as root exited $rc"
+grep -q "self-check" /tmp/check.txt || fail "--check as root printed no report: $(head -n 5 /tmp/check.txt)"
+grep -qi "sandbox is not available\|unknown assignment\|failed to start transient" /tmp/check.txt && fail "--check as root could not start its sandboxed child: $(head -n 5 /tmp/check.txt)"
+
 probe() {
 	d="/etc/systemd/system/$1.d"
 	mkdir -p "$d"
