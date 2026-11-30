@@ -91,7 +91,7 @@ func TestAgentCommandUsesSandbox(t *testing.T) {
 		t.Fatalf("child started as %s (credential %v), not through systemd-run", cmd.Path, cmd.SysProcAttr.Credential)
 	}
 	args := strings.Join(cmd.Args, " ")
-	for _, want := range []string{"-p User=paneldns-agent", "-p NoNewPrivileges=yes", "-p ProtectSystem=strict", "-p IPAddressDeny=localhost", "--pipe", "--wait", "-- /usr/bin/paneldns-agent --check"} {
+	for _, want := range []string{"-p User=paneldns-agent", "-p NoNewPrivileges=yes", "-p ProtectSystem=strict", "-p IPAddressDeny=127.0.0.0/8", "--pipe", "--wait", "-- /usr/bin/paneldns-agent --check"} {
 		if !strings.Contains(args, want) {
 			t.Errorf("systemd-run args lack %q: %s", want, args)
 		}

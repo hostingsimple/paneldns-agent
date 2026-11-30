@@ -1276,9 +1276,19 @@ replaces D-41's view that the write-back spool needed nothing more.
   default). It is now a transient unit: `systemd-run --wait --pipe --collect` with every sandbox
   setting of `paneldns-agent.service` and its drop-ins, read from `systemctl cat` in the order
   systemd applies them (`ExecStart=`, `Restart=`, `StateDirectory=` and other non-sandbox
-  settings are not passed). Settings older systemd doesn't know (`ProtectHostname` before 242,
-  `ProtectKernelLogs` 244, `ProtectClock` 245, `ProtectProc` and `ProcSubset` 247) are left out
-  there, as the service itself goes without them, since systemd-run refuses an unknown property.
+  settings are not passed). systemd-run parses each property itself (`bus-unit-util.c`) and
+  refuses one it doesn't know, which a unit file only ignores, so settings it takes only from a
+  later version are left out on older systemd, as the service itself goes without them:
+  `RestrictSUIDSGID` and `ProtectHostname` from 242, `ProtectKernelLogs` 244, `ProtectClock` 245,
+  `ProtectProc` and `ProcSubset` 247 (each checked in `bus-unit-util.c` at the tags and in NEWS;
+  every other setting passed is there from 239). Measured in CI: 239 refused
+  `RestrictSUIDSGID=yes`. `IPAddressAllow=`/`IPAddressDeny=` are passed one prefix per value, the
+  names `any`, `localhost`, `link-local` and `multicast` as their prefixes
+  (systemd.resource-control(5)): systemd-run takes a name only as the whole value and 239's one
+  prefix per value (252 refused `localhost` inside the list). Continued lines are joined, as
+  systemd reads them; `-`/`+` path prefixes and empty resets pass as they are (both handled by
+  the transient unit as by a unit file, since 239); a value with a specifier (`%h`), which a
+  transient unit would not expand, is refused. An unknown systemd version is refused.
   Without systemd-run, without the unit, or with a unit that lacks `User=paneldns-agent`,
   `NoNewPrivileges=yes`, `ProtectSystem=` or `IPAddressDeny=`, the child is not started and
   `--check` says why; it never runs unsandboxed. Only a server without the agent user at all runs
