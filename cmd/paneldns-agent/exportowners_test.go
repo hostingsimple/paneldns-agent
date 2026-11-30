@@ -120,10 +120,10 @@ func TestOwnersUnitsAgree(t *testing.T) {
 	}
 }
 
-// D-47: portal edits on CyberPanel go through the PowerDNS API it reads
-// zones from; a PowerDNS server without a panel has no owners to check an
-// edit against and answers unsupported, as other panels without an owner
-// source do.
+// D-47: portal edits on CyberPanel are spooled for the root helper, which
+// makes them with CyberPanel's CLI, as on cPanel; a PowerDNS server without
+// a panel has no owners to check an edit against and answers unsupported,
+// as other panels without an owner source do.
 func TestWritebackApplierByPanel(t *testing.T) {
 	old := panelName
 	t.Cleanup(func() { panelName = old })
@@ -135,15 +135,13 @@ func TestWritebackApplierByPanel(t *testing.T) {
 	}
 	a := &agent{cfg: cfg, src: src, stateDir: t.TempDir()}
 	for panel, want := range map[string]string{
-		host.PanelCyberPanel: "writeback.PowerDNSApplier", host.PanelNone: "writeback.Unsupported",
+		host.PanelCyberPanel: "writeback.SpoolApplier", host.PanelNone: "writeback.Unsupported",
 		host.PanelHestia: "writeback.Unsupported", host.PanelCPanel: "writeback.SpoolApplier",
 	} {
 		panelName = func() string { return panel }
 		got := a.writebackApplier()
 		var name string
 		switch got.(type) {
-		case writeback.PowerDNSApplier:
-			name = "writeback.PowerDNSApplier"
 		case writeback.Unsupported:
 			name = "writeback.Unsupported"
 		case writeback.SpoolApplier:

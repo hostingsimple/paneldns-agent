@@ -326,23 +326,21 @@ TXT, SRV and CAA records; never SOA or NS; never over a change made in the panel
 
 ```sh
 sudo sed -i 's/^WRITEBACK=.*/WRITEBACK=yes/' /etc/paneldns-agent.conf
-sudo systemctl enable --now paneldns-agent-writeback.path   # cPanel only: whmapi1 runs as root
+sudo systemctl enable --now paneldns-agent-writeback.path   # whmapi1 / CyberPanel's CLI run as root
 sudo systemctl restart paneldns-agent
 ```
 
 On cPanel the helper reads the zone with the agent user's access (docs/DECISIONS.md D-44), and
 cPanel writes a zone file anew, without the agent's ACL, on every edit, so the ACL watcher must be
-on (`systemctl is-enabled paneldns-agent-acl.path`; enrol turns it on). On CyberPanel the agent
-makes the edit itself through the local PowerDNS API, checking the owner against the owner helper's
-export (above); the path unit isn't needed. It removes and adds only the edited record where
-PowerDNS allows it (4.9.12 or 5.0.2 and later), so the set's other records keep the form
-CyberPanel stored; editing a TXT record CyberPanel stored without quotes, or changing a set's TTL,
-writes the whole set, in PowerDNS's form (TXT with quotes). **Known limitation:** a record set
-changed through the PowerDNS API (by the agent, or anything else) drops out of CyberPanel's own
-DNS editor: CyberPanel lists only rows carrying its own owner column, which the API doesn't set.
-The records are served and synced as usual; change or remove them from the PanelDNS portal
-(D-47). Each edit is logged (`journalctl -u paneldns-agent`, and `-u paneldns-agent-writeback` on
-cPanel). To stop: set the line back to `no`, disable the units, restart the agent.
+on (`systemctl is-enabled paneldns-agent-acl.path`; enrol turns it on). On CyberPanel the root
+helper makes the edit with CyberPanel's own CLI (`cyberpanel createDNSRecord`, `deleteDNSRecord`),
+so the record is CyberPanel's, in its DNS editor like one made there; the owner is checked against
+the owner helper's export (above), so `paneldns-agent-owners.timer` must be on. CyberPanel keeps
+one A, AAAA, CNAME, SRV or CAA record per name: a second one is refused. TXT records the portal
+makes are stored in quotes (`"v=spf1 -all"`), the form PowerDNS reads exactly; CyberPanel's
+editor shows the quotes. A value over 1,000 characters is refused (CyberPanel's limit). Edits made
+this way aren't sent to Cloudflare by CyberPanel's Cloudflare sync, if you use it. Each edit is
+logged (`journalctl -u paneldns-agent` and `-u paneldns-agent-writeback`). To stop: set the line back to `no`, disable the units, restart the agent.
 
 ## Withdrawn versions
 

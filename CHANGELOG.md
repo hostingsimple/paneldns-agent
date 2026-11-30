@@ -104,23 +104,28 @@ Measured on a Plesk lab server (Plesk Obsidian 18.0.82.5, Debian 12, BIND 9.18 c
   and child domain from CyberPanel's database (read-only, with the `mysql` client and root's own
   `/root/.my.cnf`; no password is handled) and writes only "domain: user" lines to
   `/var/lib/paneldns-agent/owners/domainowners` (`root:paneldns-agent` 0640 in a 0750 directory,
-  by descriptor). Enrol sets `OWNERS_FILE` to it. Zones are pushed with their owner, and
-  `WRITEBACK=yes` makes portal edits there through the local PowerDNS API. The helper's unit has
-  `CAP_DAC_READ_SEARCH` only, no network (MySQL by its socket) and `/root` read-only.
+  by descriptor). Enrol sets `OWNERS_FILE` to it. Zones are pushed with their owner. The
+  helper's unit has `CAP_DAC_READ_SEARCH` only, no network (MySQL by its socket) and `/root`
+  read-only.
+- **Portal edits on CyberPanel (D-47)**, with `WRITEBACK=yes` and
+  `paneldns-agent-writeback.path`, as on cPanel: the agent checks and spools the edit, and the root
+  helper checks it again and makes it with CyberPanel's own CLI (`createDNSRecord`,
+  `deleteDNSRecord`; an edit is a delete and a create, rolled back if the create fails), then reads
+  it back with `listDNSJson` before answering `applied`. The records are CyberPanel's own, in its
+  DNS editor. TXT values go in quoted presentation form (quotes, backslashes, `&`, `;`, `%`,
+  non-ASCII text and long values measured to round-trip exactly); a second A, AAAA, CNAME, SRV or
+  CAA of a name, which CyberPanel would silently not add, and values over 1,000 characters are
+  refused. The helper's unit needed no new permission (measured with strace).
 - `cmd/paneldns-agent/writeback_lab_test.go` (build tag `lab`) makes portal edits on the server it
-  runs on with the agent's own applier, zone read and owner file and an in-memory PanelDNS.
+  runs on with the agent's own applier, zone read and owner file and an in-memory PanelDNS, waiting
+  for the root helper's results where the edits are spooled.
 
 ### Changed
 
-- **Portal edits change one record at a time on PowerDNS (D-47).** The PowerDNS applier removes
-  and adds only the edited record (the API's PRUNE and EXTEND, PowerDNS 4.9.12 or 5.0.2 and later),
-  so the set's other records keep the form the panel stored (CyberPanel's TXT without quotes); a
-  REPLACE of the whole set was re-storing them with quotes. The zone is read again after the
-  change, and a change PowerDNS answered but didn't make (a PRUNE of a record stored in another
-  form, measured on 5.0.7), a TTL change of a set with other records, or an older PowerDNS writes
-  the whole set as before.
-- **A PowerDNS server without a panel answers portal edits `unsupported`** (D-47), like the
-  other panels the agent can't check an owner on; it answered `not_owner`.
+- **Nothing writes through the PowerDNS API any more (D-47).** A PowerDNS server without a panel
+  answers portal edits `unsupported`, like the other panels the agent can't check an owner on (it
+  answered `not_owner`); CyberPanel's go through its CLI. The PowerDNS applier (an RRset REPLACE)
+  is removed: a change through the API drops the records out of CyberPanel's editor.
 - `internal/engine/panel_lab_test.go` (build tag `lab`, never in CI) runs the push cycle against the
   server's real zone source with an in-memory PanelDNS, to time a panel's changes offline.
 

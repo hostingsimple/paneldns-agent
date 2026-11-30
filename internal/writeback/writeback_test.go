@@ -2,19 +2,13 @@ package writeback
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
-	"net/http"
-	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/hostingsimple/paneldns-agent/internal/protocol"
-	"github.com/hostingsimple/paneldns-agent/internal/source"
 	"github.com/hostingsimple/paneldns-agent/internal/zonefile"
 )
 
@@ -415,38 +409,6 @@ func TestCPanelCalls(t *testing.T) {
 	}
 	if _, err := cp.Apply(ctx, edit("create", nil, &protocol.WritebackRecord{Name: "x", Type: "A", Content: "192.0.2.1", TTL: 300})); err == nil || !strings.Contains(err.Error(), "Invalid zone") {
 		t.Fatalf("refusal: %v", err)
-	}
-}
-
-func TestPowerDNSReplace(t *testing.T) {
-	var body map[string]any
-	var method, path, key string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		method, path, key = r.Method, r.URL.EscapedPath(), r.Header.Get("X-API-Key")
-		b, _ := io.ReadAll(r.Body)
-		json.Unmarshal(b, &body)
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer srv.Close()
-	keyFile := filepath.Join(t.TempDir(), "key")
-	os.WriteFile(keyFile, []byte("secret\n"), 0o600)
-	p := &source.PowerDNS{BaseURL: srv.URL, KeyFile: keyFile, CheckListener: func(string) error { return nil }}
-	c := canon(t, zoneText)
-	a := PowerDNSApplier{
-		Read: func(context.Context, string) (*zonefile.Canonical, error) { return c, nil },
-		Replace: func(ctx context.Context, zone, owner, typ string, ttl int, rdata []string) error {
-			return p.ReplaceRRSet(ctx, source.ZoneRef{Name: zone}, owner, typ, ttl, rdata)
-		},
-	}
-	w := edit("create", nil, &protocol.WritebackRecord{Name: "@", Type: "A", Content: "192.0.2.11", TTL: 300})
-	if _, err := a.Apply(context.Background(), w); err != nil {
-		t.Fatal(err)
-	}
-	set := body["rrsets"].([]any)[0].(map[string]any)
-	recs := set["records"].([]any)
-	if method != http.MethodPatch || path != "/api/v1/servers/localhost/zones/mapped.example." || key != "secret" ||
-		set["changetype"] != "REPLACE" || set["name"] != "mapped.example." || len(recs) != 2 {
-		t.Fatalf("PATCH %s %s %q %+v", method, path, key, set)
 	}
 }
 

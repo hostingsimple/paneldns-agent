@@ -339,8 +339,8 @@ func TestRootHelperUnitsOnSystemd239(t *testing.T) {
 			t.Errorf("writeback: %s=%q, want %q", k, wb[k], v)
 		}
 	}
-	// The root helpers' directories (D-41, D-45) are not this helper's.
-	if got := wb["ReadOnlyPaths"]; !reflect.DeepEqual(got, []string{"-/var/lib/paneldns-agent/accounts", "-/var/lib/paneldns-agent/zonelist"}) {
+	// The root helpers' directories (D-41, D-45, D-47) are not this helper's.
+	if got := wb["ReadOnlyPaths"]; !reflect.DeepEqual(got, []string{"-/var/lib/paneldns-agent/accounts", "-/var/lib/paneldns-agent/zonelist", "-/var/lib/paneldns-agent/owners"}) {
 		t.Errorf("writeback: ReadOnlyPaths=%q", got)
 	}
 	// No unit of the package may rely on "none" alone.

@@ -1,15 +1,18 @@
-# paneldns-agent-writeback.service: makes portal edits in cPanel
-# (docs/DECISIONS.md D-36). Started by paneldns-agent-writeback.path.
+# paneldns-agent-writeback.service: makes portal edits in cPanel and
+# CyberPanel (docs/DECISIONS.md D-36, D-47). Started by
+# paneldns-agent-writeback.path.
 #
 # Runs `paneldns-agent apply-writebacks` as root. It does nothing unless
 # WRITEBACK=yes in /etc/paneldns-agent.conf. For each edit the agent spooled
 # (a regular file the agent user owns, at most 64 KB) it checks again what
 # the agent checked: the type allowlist (never SOA or NS), the values, the
 # zone's owner in the panel's owner file, and that the record set is still
-# the one PanelDNS last received. Then it runs whmapi1 (addzonerecord,
-# editzonerecord, removezonerecord) by its absolute path, with an argument
-# vector and no shell, and writes the result for the agent to report. At
-# most 50 edits a start.
+# the one PanelDNS last received. Then it runs the panel's own root tool by
+# its absolute path, with an argument vector and no shell: on cPanel whmapi1
+# (addzonerecord, editzonerecord, removezonerecord), on CyberPanel its CLI
+# (/usr/bin/cyberpanel createDNSRecord, deleteDNSRecord, listDNSJson to read
+# the change back), and writes the result for the agent to report. At most
+# 50 edits a start.
 #
 # What it may run is limited: one program, by absolute path, with
 # arguments the helper built from checked and percent-encoded values. It
@@ -26,10 +29,14 @@
 # the file system is read-only here but for the agent's state directory
 # (the spool) and this unit's own StateDirectory=; the capabilities are
 # those the helper needs to take the agent user's spool and leave results
-# it owns.
+# it owns. CyberPanel's CLI was measured in this sandbox on CyberPanel 3.0
+# build 10 (strace, D-47): it writes no file, reaches MySQL over its socket
+# (/var/lib/mysql/mysql.sock) and tries to fetch the Public Suffix List
+# from the internet (tldextract), which IPAddressDeny= stops; it then uses
+# the copy it ships with. No setting here had to change for it.
 
 [Unit]
-Description=PanelDNS agent: make portal edits in cPanel
+Description=PanelDNS agent: make portal edits in cPanel and CyberPanel
 Documentation=https://github.com/hostingsimple/paneldns-agent/blob/main/docs/INSTALL.md
 StartLimitIntervalSec=0
 
@@ -50,12 +57,13 @@ StateDirectoryMode=0700
 # Measured (D-42): the helper writes the spool (the agent's state
 # directory) and this unit's StateDirectory=; whmapi1 itself writes nothing
 # it needs (only cPanel's API call counter, which it skips when it can't).
-# accounts/ is the accounts helper's (D-41) and zonelist/ the zone list
-# helper's (D-45), not this one's.
+# accounts/ is the accounts helper's (D-41), zonelist/ the zone list
+# helper's (D-45) and owners/ the owner helper's (D-47), not this one's.
 ProtectSystem=strict
 ReadWritePaths=/var/lib/paneldns-agent
 ReadOnlyPaths=-/var/lib/paneldns-agent/accounts
 ReadOnlyPaths=-/var/lib/paneldns-agent/zonelist
+ReadOnlyPaths=-/var/lib/paneldns-agent/owners
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectHome=yes
