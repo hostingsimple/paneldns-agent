@@ -17,12 +17,24 @@ import (
 	"github.com/hostingsimple/paneldns-agent/internal/host"
 	"github.com/hostingsimple/paneldns-agent/internal/protocol"
 	"github.com/hostingsimple/paneldns-agent/internal/writeback"
+	"github.com/hostingsimple/paneldns-agent/internal/zonefile"
 )
 
 func rootSeams(t *testing.T, panel string) {
 	t.Helper()
-	oldEUID, oldPanel, oldIDs, oldRun := geteuid, panelName, lookupAgentIDs, runWHMAPI1
-	t.Cleanup(func() { geteuid, panelName, lookupAgentIDs, runWHMAPI1 = oldEUID, oldPanel, oldIDs, oldRun })
+	oldEUID, oldPanel, oldIDs, oldRun, oldRead := geteuid, panelName, lookupAgentIDs, runWHMAPI1, helperZoneReader
+	t.Cleanup(func() {
+		geteuid, panelName, lookupAgentIDs, runWHMAPI1, helperZoneReader = oldEUID, oldPanel, oldIDs, oldRun, oldRead
+	})
+	// The helper reads zones as the agent user through systemd-run (D-44);
+	// the tests read in process, as read-zone itself does.
+	helperZoneReader = func(cfg config.Config, _ string) func(context.Context, string) (*zonefile.Canonical, error) {
+		src, err := newSource(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return zoneReader(src)
+	}
 	geteuid = func() int { return 0 }
 	panelName = func() string { return panel }
 	lookupAgentIDs = func() (int, int, error) { return -1, -1, nil }

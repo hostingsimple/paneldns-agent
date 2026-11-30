@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -110,5 +111,27 @@ func TestAgentCommandUsesSandbox(t *testing.T) {
 	}
 	if cmd, err := agentCommand("/usr/bin/paneldns-agent", "--check"); cmd != nil || !errors.Is(err, errNoSandbox) {
 		t.Fatalf("without the unit: %v %v, want a refusal", cmd, err)
+	}
+}
+
+// D-44: the write-back helper reads a zone only through the agent's
+// sandbox; without it (no systemd-run) the read fails, it never falls back
+// to reading as root. A zone name that isn't one is refused before
+// anything starts.
+func TestAgentZoneReaderNeedsSandbox(t *testing.T) {
+	oldUser, oldFind := lookupUser, findSystemdRun
+	t.Cleanup(func() { lookupUser, findSystemdRun = oldUser, oldFind })
+	lookupUser = func(string) (*user.User, error) {
+		return &user.User{Uid: "990", Gid: "990", Username: "paneldns-agent"}, nil
+	}
+	started := false
+	findSystemdRun = func() (string, error) { started = true; return "", errors.New("not found") }
+	read := agentZoneReader("/etc/paneldns-agent.conf")
+	if _, err := read(context.Background(), "-p"); err == nil || started {
+		t.Fatalf("bad zone name: %v (started %v)", err, started)
+	}
+	c, err := read(context.Background(), "mapped.example")
+	if err == nil || c != nil || !strings.Contains(err.Error(), "can't be started") {
+		t.Fatalf("without systemd-run: %v %v", c, err)
 	}
 }

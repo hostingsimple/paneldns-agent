@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/hostingsimple/paneldns-agent/internal/accounts"
@@ -39,6 +40,39 @@ var (
 		return cmd.Output()
 	}
 )
+
+// helperZoneReader is how apply-writebacks reads a zone for its conflict
+// check: as the agent user in the agent's sandbox (agentZoneReader; a seam
+// for tests, which read in process).
+var helperZoneReader = func(_ config.Config, configPath string) func(ctx context.Context, zone string) (*zonefile.Canonical, error) {
+	return retryDenied(agentZoneReader(configPath), aclWait, 500*time.Millisecond)
+}
+
+// aclWait is how long the helper waits for the ACL watcher (D-30) when the
+// agent user can't read a zone file. cPanel writes a zone file anew, without
+// the agent's ACL, on every edit (measured on WHM 11.138: mode 0600, ACL
+// mask ---), so the next edit to the same zone in one run can find it
+// unreadable until paneldns-agent-acl.path has put the ACL back.
+const aclWait = 15 * time.Second
+
+// retryDenied retries read while it fails with "permission denied", every
+// step until wait has passed, then gives the last error.
+func retryDenied(read func(context.Context, string) (*zonefile.Canonical, error), wait, step time.Duration) func(context.Context, string) (*zonefile.Canonical, error) {
+	return func(ctx context.Context, zone string) (*zonefile.Canonical, error) {
+		deadline := time.Now().Add(wait)
+		for {
+			c, err := read(ctx, zone)
+			if err == nil || !strings.Contains(strings.ToLower(err.Error()), "permission denied") || time.Now().Add(step).After(deadline) {
+				return c, err
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(step):
+			}
+		}
+	}
+}
 
 // zoneReader reads a zone as a push would (listing, then the source's read
 // and the canonical form), for the write-back's conflict check (D-36).
@@ -297,11 +331,9 @@ func cmdApplyWritebacks(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "paneldns-agent apply-writebacks:", err)
 		return 1
 	}
-	src, err := newSource(cfg)
-	if err != nil {
-		fmt.Fprintln(stderr, "paneldns-agent apply-writebacks:", err)
-		return 1
-	}
+	// D-44: the zone is read by the agent user in the agent's sandbox,
+	// never by root (read-zone, started through systemd-run).
+	readZone := helperZoneReader(cfg, *configPath)
 	var applier writeback.Applier = writeback.CPanel{Run: runWHMAPI1}
 	if p := panelName(); p != host.PanelCPanel {
 		applier = writeback.Unsupported{Panel: p}
@@ -324,7 +356,7 @@ func cmdApplyWritebacks(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "paneldns-agent apply-writebacks: edit", w.ID, ": no valid nonce; removed")
 			continue
 		}
-		res := writeback.ApplyOne(ctx, w, owners, zoneReader(src), applier, time.Now(), record.Admit)
+		res := writeback.ApplyOne(ctx, w, owners, readZone, applier, time.Now(), record.Admit)
 		writeback.Audit(log, res, &w)
 		if err := spool.WriteResult(res); err != nil {
 			fmt.Fprintln(stderr, "paneldns-agent apply-writebacks: result of edit", w.ID, ":", err)

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hostingsimple/paneldns-agent/internal/protocol"
 )
@@ -160,5 +161,17 @@ func TestNonceIsAPlainToken(t *testing.T) {
 	}
 	if !ValidNonce("0123456789abcdef0123456789abcdef") {
 		t.Fatal("PanelDNS's nonce refused")
+	}
+}
+
+// D-44: a result's message (it may quote a zone file's text or cPanel's
+// reason) reaches PanelDNS printable, at most MaxMessage bytes, and cut at
+// a character boundary.
+func TestResultMessageIsSafe(t *testing.T) {
+	w := edit("create", nil, &protocol.WritebackRecord{Name: "t", Type: "A", Content: "192.0.2.1", TTL: 300})
+	msg := "zone x: \x1b[2J\x07bad \xff" + strings.Repeat("é", 200)
+	got := result(w, protocol.WritebackFailed, CodeInvalid, msg).Message
+	if len(got) > MaxMessage || !utf8.ValidString(got) || strings.ContainsAny(got, "\x1b\x07") || !strings.HasPrefix(got, "zone x: ?[2J?bad ?é") {
+		t.Fatalf("message %q (%d bytes)", got, len(got))
 	}
 }
