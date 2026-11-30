@@ -3,8 +3,10 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"os/exec"
+	"os/user"
 	"strconv"
 	"strings"
 	"testing"
@@ -58,5 +60,55 @@ func TestAgentChildOutputCleaned(t *testing.T) {
 	b, _ := os.ReadFile(out.Name())
 	if strings.ContainsAny(string(b), "\x1b\x07") || string(b) != "ok ?]52;c;aGk=? ?[2J done\n" {
 		t.Errorf("child output reached the caller as %q", b)
+	}
+}
+
+// TestAgentCommandUsesSandbox (R2-3): the agent-user child is started by
+// systemd-run with the agent unit's sandbox, never directly; without
+// systemd-run, or without the unit, it is refused, not run unsandboxed.
+func TestAgentCommandUsesSandbox(t *testing.T) {
+	oldUser, oldFind, oldCtl := lookupUser, findSystemdRun, runSystemctl
+	t.Cleanup(func() { lookupUser, findSystemdRun, runSystemctl = oldUser, oldFind, oldCtl })
+	lookupUser = func(string) (*user.User, error) {
+		return &user.User{Uid: "990", Gid: "990", Username: "paneldns-agent"}, nil
+	}
+	cat := catOf(t)
+	runSystemctl = func(args ...string) ([]byte, error) {
+		switch {
+		case len(args) == 2 && args[0] == "cat" && args[1] == AgentUnit:
+			return []byte(cat), nil
+		case len(args) == 1 && args[0] == "--version":
+			return []byte("systemd 252 (252.5-2)\n"), nil
+		}
+		return nil, errors.New("unexpected systemctl " + strings.Join(args, " "))
+	}
+	findSystemdRun = func() (string, error) { return "/usr/bin/systemd-run", nil }
+	cmd, err := agentCommand("/usr/bin/paneldns-agent", "--check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmd.Path != "/usr/bin/systemd-run" || cmd.SysProcAttr.Credential != nil {
+		t.Fatalf("child started as %s (credential %v), not through systemd-run", cmd.Path, cmd.SysProcAttr.Credential)
+	}
+	args := strings.Join(cmd.Args, " ")
+	for _, want := range []string{"-p User=paneldns-agent", "-p NoNewPrivileges=yes", "-p ProtectSystem=strict", "-p IPAddressDeny=localhost", "--pipe", "--wait", "-- /usr/bin/paneldns-agent --check"} {
+		if !strings.Contains(args, want) {
+			t.Errorf("systemd-run args lack %q: %s", want, args)
+		}
+	}
+	if !cmd.SysProcAttr.Setsid {
+		t.Error("systemd-run not in a session of its own")
+	}
+
+	findSystemdRun = func() (string, error) { return "", errors.New("not found") }
+	if cmd, err := agentCommand("/usr/bin/paneldns-agent", "--check"); cmd != nil || !errors.Is(err, errNoSandbox) {
+		t.Fatalf("without systemd-run: %v %v, want a refusal", cmd, err)
+	}
+	findSystemdRun = func() (string, error) { return "/usr/bin/systemd-run", nil }
+	runSystemctl = func(args ...string) ([]byte, error) {
+		return []byte("No files found for paneldns-agent.service."), errors.New("exit status 1")
+	}
+	if cmd, err := agentCommand("/usr/bin/paneldns-agent", "--check"); cmd != nil || !errors.Is(err, errNoSandbox) {
+		t.Fatalf("without the unit: %v %v, want a refusal", cmd, err)
 	}
 }

@@ -91,7 +91,7 @@ func afterEnrol(o afterOptions) func(context.Context, config.Config, enrol.Detec
 			fmt.Fprintf(o.out, "ACL watcher %s enabled: it restores the agent's read access when the panel writes zone files\n", enrol.ACLPathUnit)
 		}
 
-		fmt.Fprintln(o.out, "\nRunning paneldns-agent --check as", enrol.User, "...")
+		fmt.Fprintln(o.out, "\nRunning paneldns-agent --check as", enrol.User, "in the service's sandbox ...")
 		self, err := os.Executable()
 		if err != nil {
 			return err

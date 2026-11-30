@@ -11,42 +11,57 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/hostingsimple/paneldns-agent/internal/enrol"
 	"github.com/hostingsimple/paneldns-agent/internal/safefs"
 	"github.com/hostingsimple/paneldns-agent/internal/state"
+	"github.com/hostingsimple/paneldns-agent/internal/syspath"
 )
 
 // errNoAgentUser means the agent user doesn't exist (the package creates it).
 var errNoAgentUser = errors.New("user " + enrol.User + " not found")
 
-// agentCommand builds a command that runs as the agent user, with a fixed
-// PATH and no inherited environment.
+// agentCommand builds a command that runs as the agent user inside the
+// agent service's sandbox (agentsandbox.go): systemd-run with the unit's
+// sandbox settings, a fixed PATH and no inherited environment. It is never
+// run outside that sandbox: without systemd-run or the unit it refuses.
 func agentCommand(name string, args ...string) (*exec.Cmd, error) {
-	u, err := user.Lookup(enrol.User)
-	if err != nil {
+	if _, err := lookupUser(enrol.User); err != nil {
 		var unknown user.UnknownUserError
 		if errors.As(err, &unknown) {
 			return nil, errNoAgentUser
 		}
 		return nil, err
 	}
-	uid, err := strconv.ParseUint(u.Uid, 10, 32)
+	run, err := findSystemdRun()
 	if err != nil {
-		return nil, fmt.Errorf("user %s: uid %q: %w", enrol.User, u.Uid, err)
+		return nil, fmt.Errorf("%w: systemd-run not found (%v); the check runs only inside the agent's sandbox", errNoSandbox, err)
 	}
-	gid, err := strconv.ParseUint(u.Gid, 10, 32)
+	cat, err := runSystemctl("cat", AgentUnit)
 	if err != nil {
-		return nil, fmt.Errorf("user %s: gid %q: %w", enrol.User, u.Gid, err)
+		return nil, fmt.Errorf("%w: systemctl cat %s: %v: %s", errNoSandbox, AgentUnit, err, strings.TrimSpace(string(cat)))
 	}
-	cmd := exec.Command(name, args...)
+	ver, _ := runSystemctl("--version")
+	props, err := sandboxProperties(string(cat), systemdMajor(string(ver)))
+	if err != nil {
+		return nil, err
+	}
+	argv := sandboxArgv(run, props, name, args...)
+	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C"}
 	cmd.Dir = "/"
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid), Groups: []uint32{}}}
 	detach(cmd)
 	return cmd, nil
 }
+
+// lookupUser is user.Lookup (a seam for tests).
+var lookupUser = user.Lookup
+
+// findSystemdRun finds systemd-run in the system directories (a seam for
+// tests).
+var findSystemdRun = func() (string, error) { return syspath.Find("systemd-run") }
 
 // detach keeps a child that runs as another user away from the caller's
 // terminal: a session of its own, so the terminal is not its controlling
