@@ -209,7 +209,7 @@ type inlineKeySrc struct{ *fakeSrc }
 func (s inlineKeySrc) List(ctx context.Context) (*source.Listing, error) {
 	l, err := s.fakeSrc.List(ctx)
 	if err == nil {
-		l.InlineKey = namedconf.InlineKeyError([]namedconf.KeyRef{{File: "/etc/named.conf", Line: 12, Name: "rndc-key"}})
+		l.InlineKey = namedconf.InlineKeyError([]namedconf.KeyRef{{File: "/etc/named.conf", Line: 12, Name: "rndc-key"}}, "")
 	}
 	return l, err
 }

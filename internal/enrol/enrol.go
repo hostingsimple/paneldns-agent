@@ -283,5 +283,5 @@ func RefuseInlineKeys(cfg config.Config) error {
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", cfg.ZonesFile, err)
 	}
-	return namedconf.InlineKeyError(conf.InlineKeys)
+	return namedconf.InlineKeyError(conf.InlineKeys, cfg.Chroot)
 }

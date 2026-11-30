@@ -113,7 +113,7 @@ func PlanACLs(cfg config.Config) (*ACLPlan, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := namedconf.InlineKeyError(conf.InlineKeys); err != nil {
+		if err := namedconf.InlineKeyError(conf.InlineKeys, cfg.Chroot); err != nil {
 			return nil, err
 		}
 		files := []string{cfg.ZonesFile}

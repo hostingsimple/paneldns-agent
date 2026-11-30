@@ -309,7 +309,10 @@ func integrity(zone, view, opts []*Stmt) string {
 var ErrInlineKey = errors.New("named.conf holds a key secret in a file the agent reads")
 
 // InlineKeyError explains which key statements to move, or returns nil.
-func InlineKeyError(keys []KeyRef) error {
+// chroot is named's chroot (CHROOT): there the key file lives inside it,
+// and named.conf names it by the path named sees, without the prefix
+// (Plesk's /var/named/run-root, measured on Plesk Obsidian 18.0.82).
+func InlineKeyError(keys []KeyRef, chroot string) error {
 	if len(keys) == 0 {
 		return nil
 	}
@@ -317,5 +320,12 @@ func InlineKeyError(keys []KeyRef) error {
 	for i, k := range keys {
 		locs[i] = k.String()
 	}
-	return fmt.Errorf("%w: %s. Move each key statement into a separate file that holds only key statements (for example /etc/named.keys.conf, mode 0640 root:named), include that file from named.conf, and don't grant paneldns-agent read access to it", ErrInlineKey, strings.Join(locs, ", "))
+	const inNamed = "/etc/named.keys.conf"
+	where := fmt.Sprintf("for example %s, mode 0640, owner root and named's group (named, or bind on Debian and Ubuntu)", inNamed)
+	include := fmt.Sprintf("include that file from named.conf (include %q;)", inNamed)
+	if c := strings.TrimRight(chroot, "/"); c != "" {
+		where = fmt.Sprintf("for example %s%s, inside named's chroot, mode 0640, owner root and named's group (named, or bind on Debian and Ubuntu)", c, inNamed)
+		include = fmt.Sprintf("include that file from named.conf by the path named sees in its chroot (include %q;)", inNamed)
+	}
+	return fmt.Errorf("%w: %s. Move each key statement into a separate file that holds only key statements (%s), %s, and don't grant paneldns-agent read access to it", ErrInlineKey, strings.Join(locs, ", "), where, include)
 }
