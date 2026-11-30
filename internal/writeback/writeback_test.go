@@ -322,6 +322,44 @@ func TestRunnerWithoutOwnerFileRefuses(t *testing.T) {
 	}
 }
 
+// A panel this version can't write to answers unsupported (D-36), even
+// though it has no owner file (Plesk) and whatever the edit holds: before
+// the fix the owner check answered not_owner first. Nothing is read, made or
+// counted against the caps.
+func TestRunnerUnsupportedPanel(t *testing.T) {
+	ctx := context.Background()
+	api := &fakeAPI{}
+	reads := 0
+	r := &Runner{
+		API: api, Apply: Unsupported{Panel: "plesk"},
+		Read:  func(context.Context, string) (*zonefile.Canonical, error) { reads++; return canon(t, zoneText), nil },
+		Store: &Store{Path: filepath.Join(t.TempDir(), StoreFile)},
+	}
+	bad := edit("create", nil, &protocol.WritebackRecord{Name: "sub", Type: "NS", Content: "ns.example.net", TTL: 300})
+	bad.ID = 8
+	api.pull = []protocol.Writeback{createShop(t), bad}
+	if n, err := r.Run(ctx); err != nil || n != 2 {
+		t.Fatalf("run: %d %v", n, err)
+	}
+	for _, res := range api.acks[0] {
+		if res.Status != protocol.WritebackFailed || res.Code != CodeUnsupported || !strings.Contains(res.Message, "plesk") {
+			t.Errorf("result %+v, want failed/unsupported", res)
+		}
+	}
+	if reads != 0 {
+		t.Errorf("the zone was read %d times for an unsupported panel", reads)
+	}
+	if !r.Store.Take("mapped.example", time.Now()) {
+		t.Error("an unsupported edit counted against the zone's cap")
+	}
+
+	// The root helper's path answers the same.
+	res := ApplyOne(ctx, createShop(t), nil, r.Read, Unsupported{Panel: "plesk"}, time.Now(), nil)
+	if res.Status != protocol.WritebackFailed || res.Code != CodeUnsupported {
+		t.Fatalf("ApplyOne: %+v", res)
+	}
+}
+
 func TestCPanelCalls(t *testing.T) {
 	ctx := context.Background()
 	var calls [][]string
