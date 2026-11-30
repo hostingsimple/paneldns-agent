@@ -4,7 +4,7 @@ All notable changes to this project are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.13] - 2026-11-30
 
 Hardening for 1.0.0: the write-back helper's values, zone read and sandbox measured on a cPanel
 server, links below the zone directories, inherited ACLs, and the PowerDNS API address.
@@ -62,6 +62,8 @@ server, links below the zone directories, inherited ACLs, and the PowerDNS API a
   run by hand on a cPanel lab server.
 
 ## [0.1.12] - 2026-11-30
+
+Tagged but never published: superseded by 0.1.13, which includes everything below.
 
 Hardening from a second review of the root helpers.
 
