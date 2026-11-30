@@ -1750,6 +1750,17 @@ the period scales with the zone count. `cmd`: the write-back's read waits out an
 answers `ErrZoneChanging` past the wait, the helper recognises `read-zone`'s marker, and Verify
 answers `conflict`.
 
+*Measured on the HestiaCP lab box* (Debian 12, 2026-11-30; a 23-record zone, edits of 8.0 to
+8.6 s with `v-add-dns-record`), with `internal/engine/panel_lab_test.go`'s `TestLabReadLoop`, which
+reads the zone as a push does (`engine.Prepare`), as the agent user, every 150 ms during the edit:
+with `ZONE_SETTLE=3`, 270 reads over four edits gave 20 accepted (all complete: the old zone
+before the edit started, or the new one with its record, 3 s after it ended), 250 put off and
+none failed; with `ZONE_SETTLE=0`, the re-read check alone, 60 reads during one edit gave 5
+accepted zones with only the SOA and one NS. HestiaCP's file is still for about 0.3 s between
+appends, far longer than a read takes, so the check after the read rarely sees a change: the
+window is what holds. `read-zone` started 1 s into an edit returned after 12 s with the complete
+new zone (the write-back's wait).
+
 **Residual risk.** A panel that pauses for longer than the window in the middle of rewriting a
 file, and writes nothing during the agent's read, can still be read half-written; 3 s is ten
 times HestiaCP's measured gap, and `ZONE_SETTLE` can be raised. A zone changed continuously

@@ -21,6 +21,8 @@ package engine
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"strings"
@@ -78,7 +80,7 @@ func TestLabWatch(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	src := &source.BIND{ConfFile: cfg.ZonesFile, Chroot: cfg.Chroot, View: cfg.View}
+	src := &source.BIND{ConfFile: cfg.ZonesFile, Chroot: cfg.Chroot, View: cfg.View, Settle: time.Duration(cfg.ZoneSettle) * time.Second}
 	api := labAPI{fakeAPI: newAPI(), t: t}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	interval := time.Duration(cfg.Interval) * time.Second
@@ -93,4 +95,74 @@ func TestLabWatch(t *testing.T) {
 			t.Errorf("%s: %s", name, z.Error)
 		}
 	}
+}
+
+// TestLabReadLoop reads one zone PANELDNS_LAB_READS times (default 60) as
+// a push does (engine.Prepare: the source's read with the settle window and
+// the re-read check, D-46, then the canonical form), as fast as it can, and
+// prints each outcome: accepted (records, serial), put off (being written)
+// or failed. Start a panel edit of the zone just before it, e.g. on
+// HestiaCP:
+//
+//	v-add-dns-record admin example.test lab1 A 192.0.2.1 &
+//	PANELDNS_LAB_ZONE=example.test ./engine-lab -test.v -test.run LabReadLoop
+//
+// PANELDNS_LAB_GAP (a duration) spaces the reads out over the edit.
+// PANELDNS_LAB_MIN_RECORDS fails the test if an accepted read has fewer
+// records (a half-written zone).
+func TestLabReadLoop(t *testing.T) {
+	path := os.Getenv("PANELDNS_LAB_CONFIG")
+	if path == "" {
+		path = config.DefaultPath
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zone := os.Getenv("PANELDNS_LAB_ZONE")
+	if zone == "" {
+		t.Skip("PANELDNS_LAB_ZONE not set")
+	}
+	n, minRecords := 60, 0
+	fmt.Sscan(os.Getenv("PANELDNS_LAB_READS"), &n)
+	fmt.Sscan(os.Getenv("PANELDNS_LAB_MIN_RECORDS"), &minRecords)
+	gap, _ := time.ParseDuration(os.Getenv("PANELDNS_LAB_GAP")) // between reads
+	src := &source.BIND{ConfFile: cfg.ZonesFile, Chroot: cfg.Chroot, View: cfg.View, Settle: time.Duration(cfg.ZoneSettle) * time.Second}
+	ctx := context.Background()
+	accepted, putOff, failed := 0, 0, 0
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			time.Sleep(gap)
+		}
+		l, err := src.List(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ref source.ZoneRef
+		for _, z := range l.Zones {
+			if z.Name == zone {
+				ref = z
+			}
+		}
+		if ref.Name == "" {
+			t.Fatalf("zone %s not listed", zone)
+		}
+		c, _, err := Prepare(ctx, src, ref)
+		now := time.Now().UTC().Format("15:04:05.000")
+		switch {
+		case errors.Is(err, source.ErrUnsettled):
+			putOff++
+			t.Logf("%s read %2d: put off: %v", now, i+1, err)
+		case err != nil:
+			failed++
+			t.Logf("%s read %2d: failed: %v", now, i+1, err)
+		default:
+			accepted++
+			t.Logf("%s read %2d: accepted: %d records, serial %d, %s", now, i+1, len(c.Lines), c.Serial, c.Hash)
+			if len(c.Lines) < minRecords {
+				t.Errorf("read %d accepted a zone with %d records, fewer than %d", i+1, len(c.Lines), minRecords)
+			}
+		}
+	}
+	t.Logf("%d reads: %d accepted, %d put off, %d failed (settle %ds)", n, accepted, putOff, failed, cfg.ZoneSettle)
 }
