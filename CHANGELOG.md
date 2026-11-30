@@ -4,7 +4,7 @@ All notable changes to this project are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.14] - 2026-11-30
 
 Measured on a Plesk lab server (Plesk Obsidian 18.0.82.5, Debian 12, BIND 9.18 chrooted in
 `/var/named/run-root`).
