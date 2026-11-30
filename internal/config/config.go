@@ -8,7 +8,7 @@ package config
 import (
 	"bufio"
 	"fmt"
-	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -287,7 +287,10 @@ func ValidateURL(raw string) error {
 }
 
 // ValidatePDNSURL accepts http or https URLs whose host is a loopback
-// address (spec 7.2: loopback only).
+// address literal (spec 7.2: loopback only). A name, "localhost" included,
+// is refused: the listener check (who owns the socket the API key goes to)
+// is made for one address, and a name may be dialled at another (localhost
+// at ::1 where the check looked at 127.0.0.1; D-44).
 func ValidatePDNSURL(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -296,15 +299,25 @@ func ValidatePDNSURL(raw string) error {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return fmt.Errorf("must be http:// or https://")
 	}
-	h := u.Hostname()
-	if h == "localhost" {
-		return nil
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("must not contain user info, a query or a fragment")
 	}
-	ip := net.ParseIP(h)
-	if ip == nil || !ip.IsLoopback() {
+	h := u.Hostname()
+	if strings.EqualFold(h, "localhost") {
+		return fmt.Errorf("must name the loopback address itself, not localhost: use http://127.0.0.1%s or http://[::1]%s", portPart(u), portPart(u))
+	}
+	ip, err := netip.ParseAddr(h)
+	if err != nil || ip.Zone() != "" || ip.Is4In6() || !ip.IsLoopback() {
 		return fmt.Errorf("must point at a loopback address (127.0.0.1 or ::1)")
 	}
 	return nil
+}
+
+func portPart(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return ":" + p
+	}
+	return ""
 }
 
 // SetValues returns text with each key in vals set to its value. Existing

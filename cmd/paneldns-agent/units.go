@@ -78,11 +78,8 @@ func networkAllow(cfg config.Config) []string {
 	}
 	if cfg.ZoneSource == config.SourcePowerDNSAPI {
 		if u, err := url.Parse(cfg.PDNSAPIURL); err == nil {
-			h := u.Hostname()
-			if h == "localhost" {
-				h = "127.0.0.1"
-			}
-			if a, err := netip.ParseAddr(h); err == nil {
+			// An address literal (config.ValidatePDNSURL refuses names).
+			if a, err := netip.ParseAddr(u.Hostname()); err == nil {
 				add(a)
 			}
 		}
