@@ -3,6 +3,8 @@
 package safefs
 
 import (
+	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path"
@@ -200,4 +202,49 @@ func openNonblock(p string) (*os.File, error) {
 		return nil, pathErr("open", p, err)
 	}
 	return os.NewFile(uintptr(fd), p), nil
+}
+
+func readBeneath(root string, parts []string, max int64) ([]byte, error) {
+	fd, err := syscall.Open(root, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, pathErr("open", root, err)
+	}
+	d := &Dir{fd: fd, name: root}
+	defer func() { d.Close() }()
+	for _, p := range parts[:len(parts)-1] {
+		sub, err := d.OpenDir(p)
+		if err != nil {
+			return nil, linkErr(err, d.sub(p))
+		}
+		d.Close()
+		d = sub
+	}
+	last := parts[len(parts)-1]
+	f, fi, err := d.Open(last)
+	if err != nil {
+		return nil, linkErr(err, d.sub(last))
+	}
+	defer f.Close()
+	if !fi.IsRegular() {
+		return nil, &fs.PathError{Op: "read", Path: d.sub(last), Err: ErrNotRegular}
+	}
+	if fi.Size > max {
+		return nil, fmt.Errorf("%s is larger than %d bytes", d.sub(last), max)
+	}
+	return ReadAllLimit(f, max, d.sub(last))
+}
+
+// linkErr reports ELOOP from an O_NOFOLLOW open (a link at the name), or
+// ENOTDIR from an O_DIRECTORY|O_NOFOLLOW one (a link to a directory, or a
+// file), as ErrLink when the name is a link.
+func linkErr(err error, p string) error {
+	if errors.Is(err, syscall.ELOOP) {
+		return &fs.PathError{Op: "open", Path: p, Err: ErrLink}
+	}
+	if errors.Is(err, syscall.ENOTDIR) {
+		if fi, lerr := os.Lstat(p); lerr == nil && fi.Mode()&fs.ModeSymlink != 0 {
+			return &fs.PathError{Op: "open", Path: p, Err: ErrLink}
+		}
+	}
+	return err
 }

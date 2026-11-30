@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -97,6 +98,18 @@ func (b *BIND) readZoneFile(p string) ([]byte, error) {
 		return nil, fmt.Errorf("%s is larger than %d bytes", p, MaxCompiledSize)
 	}
 	return data, nil
+}
+
+// readInclude reads an $INCLUDEd file below its allowed root without
+// following a symbolic link at any component under that root (D-44): a
+// link inside a zone directory could otherwise point the reader at any
+// file it can open, the allow-list having checked the name only.
+func (b *BIND) readInclude(root, p string) ([]byte, error) {
+	if b.ReadFile != nil {
+		return b.readZoneFile(p)
+	}
+	rel := strings.TrimPrefix(p, strings.TrimSuffix(root, "/")+"/")
+	return safefs.ReadBeneath(root, rel, MaxCompiledSize)
 }
 
 func (b *BIND) stat(p string) (fs.FileInfo, error) {
@@ -299,10 +312,12 @@ func (b *BIND) Read(ctx context.Context, ref ZoneRef) ([]zonefile.RR, error) {
 	return zonefile.Parse(data, zonefile.Options{MaxRecords: zonefile.DefaultMaxRecords,
 		Origin: origin, File: z.File, IncludeDir: conf.Directory,
 		IncludeRoot: b.Chroot, ReadFile: func(name string) ([]byte, error) {
-			if err := includeAllowed(path.Clean(name), roots); err != nil {
+			name = path.Clean(name)
+			root, err := includeAllowed(name, roots)
+			if err != nil {
 				return nil, err
 			}
-			return b.readZoneFile(name)
+			return b.readInclude(root, name)
 		},
 	})
 }
@@ -327,19 +342,29 @@ func (b *BIND) includeRoots(conf *namedconf.Conf) []string {
 // state directory or at key material. The agent would otherwise read any
 // file it can open, its own private key included, into a zone, and report
 // the parse errors to PanelDNS.
-func includeAllowed(target string, roots []string) error {
+//
+// It returns the root target is under (the longest, when roots nest): the
+// file is read below it without following links (readInclude).
+func includeAllowed(target string, roots []string) (string, error) {
 	base := path.Base(target)
 	if target == config.StateDir || strings.HasPrefix(target, config.StateDir+"/") ||
 		strings.HasSuffix(base, ".private") || base == "rndc.key" || base == "rndc.conf" || base == "pdns.conf" {
-		return fmt.Errorf("$INCLUDE %s: the agent never reads this file", target)
+		return "", fmt.Errorf("$INCLUDE %s: the agent never reads this file", target)
 	}
+	best := ""
 	for _, r := range roots {
 		r = strings.TrimSuffix(path.Clean(r), "/")
-		if strings.HasPrefix(target, r+"/") {
-			return nil
+		if strings.HasPrefix(target, r+"/") && len(r) > len(best) {
+			best = r
 		}
 	}
-	return fmt.Errorf("$INCLUDE %s is outside named's directory and the zone directories; not read", target)
+	if best == "" && strings.HasPrefix(target, "/") && slices.Contains(roots, "/") {
+		best = "/"
+	}
+	if best != "" {
+		return best, nil
+	}
+	return "", fmt.Errorf("$INCLUDE %s is outside named's directory and the zone directories; not read", target)
 }
 
 // checkIncludes follows $INCLUDE through a text zone file and the files it
@@ -348,9 +373,18 @@ func includeAllowed(target string, roots []string) error {
 // named-compilezone, which reports them.
 func (b *BIND) checkIncludes(conf *namedconf.Conf, z namedconf.Zone, roots []string) error {
 	seen := map[string]bool{z.File: true}
-	var walk func(file string, depth int) error
-	walk = func(file string, depth int) error {
-		data, err := b.readZoneFile(file)
+	var walk func(file, root string, depth int) error
+	walk = func(file, root string, depth int) error {
+		var data []byte
+		var err error
+		if root == "" {
+			data, err = b.readZoneFile(file) // the zone file itself, as named.conf names it
+		} else {
+			data, err = b.readInclude(root, file)
+		}
+		if errors.Is(err, safefs.ErrLink) {
+			return fmt.Errorf("zone %s: %w", z.Name, err)
+		}
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
 			return nil // named-compilezone reports it
 		}
@@ -370,7 +404,8 @@ func (b *BIND) checkIncludes(conf *namedconf.Conf, z namedconf.Zone, roots []str
 				p = path.Join(b.Chroot, p)
 			}
 			p = path.Clean(p)
-			if err := includeAllowed(p, roots); err != nil {
+			root, err := includeAllowed(p, roots)
+			if err != nil {
 				return fmt.Errorf("zone %s (%s): %w", z.Name, file, err)
 			}
 			if depth+1 > zonefile.MaxIncludeDepth {
@@ -380,13 +415,13 @@ func (b *BIND) checkIncludes(conf *namedconf.Conf, z namedconf.Zone, roots []str
 				continue
 			}
 			seen[p] = true
-			if err := walk(p, depth+1); err != nil {
+			if err := walk(p, root, depth+1); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	return walk(z.File, 0)
+	return walk(z.File, "", 0)
 }
 
 func (b *BIND) compile(ctx context.Context, argv []string) ([]byte, error) {

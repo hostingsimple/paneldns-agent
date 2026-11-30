@@ -57,3 +57,20 @@ func (d *Dir) Chmod(fs.FileMode) error { return ErrUnsupported }
 // openNonblock is a plain open off Linux (development builds; the
 // file-type check in ReadRegular still applies).
 func openNonblock(p string) (*os.File, error) { return os.Open(p) }
+
+// readBeneath off Linux (development builds): each component is checked
+// with Lstat, then the file read by name.
+func readBeneath(root string, parts []string, max int64) ([]byte, error) {
+	p := root
+	for _, c := range parts {
+		p = p + "/" + c
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return nil, err
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			return nil, &fs.PathError{Op: "open", Path: p, Err: ErrLink}
+		}
+	}
+	return ReadRegular(p, max)
+}
