@@ -63,10 +63,18 @@ func DetectSource() (Detected, error) {
 	// P1 on fusion (DirectAdmin on Ubuntu 24.04): /etc/named.conf was a stale panel template
 	// pointing at a /var/named that did not exist, while the running named read
 	// /etc/bind/named.conf. The config the running named uses wins over the first file found.
-	if c, how := runningNamedConf(); c != "" && fileExists(c) {
-		d.ZoneSource, d.ZonesFile = config.SourceBIND, c
-		if others := otherNamedConfs(c); len(others) > 0 {
-			d.Notes = append(d.Notes, fmt.Sprintf("named reads %s (%s); also found, not used: %s", c, how, strings.Join(others, ", ")))
+	// A named started with -t reads its -c (or default) config inside that
+	// chroot: Plesk on Debian runs `named -t /var/named/run-root -c
+	// /etc/named.conf`, where /etc/named.conf on the host is only Plesk's link
+	// into the chroot, and Debian's unused /etc/bind/named.conf sits beside it.
+	if c, chroot, how := runningNamedConf(); c != "" && fileExists(path.Join(chroot, c)) {
+		host := path.Join(chroot, c)
+		d.ZoneSource, d.ZonesFile, d.Chroot = config.SourceBIND, host, chroot
+		if chroot != "" {
+			d.Notes = append(d.Notes, fmt.Sprintf("named runs chrooted in %s (named -t)", chroot))
+		}
+		if others := otherNamedConfs(host); len(others) > 0 {
+			d.Notes = append(d.Notes, fmt.Sprintf("named reads %s (%s); also found, not used: %s", host, how, strings.Join(others, ", ")))
 		}
 		return d, nil
 	}
@@ -262,11 +270,12 @@ var namedVersionOutput = func() ([]byte, error) {
 }
 
 // runningNamedConf returns the named.conf the running named reads: its -c argument, or else
-// the compiled-in default from `named -V`. Empty when no named process is found.
-func runningNamedConf() (conf, how string) {
+// the compiled-in default from `named -V`, and its -t chroot ("" without one; conf is then the
+// path named sees inside it). Empty when no named process is found.
+func runningNamedConf() (conf, chroot, how string) {
 	entries, err := os.ReadDir(rooted("/proc"))
 	if err != nil {
-		return "", ""
+		return "", "", ""
 	}
 	found := false
 	var trusted map[string]bool
@@ -293,28 +302,56 @@ func runningNamedConf() (conf, how string) {
 			continue
 		}
 		args := strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
-		for i, a := range args {
-			if a == "-c" && i+1 < len(args) {
-				return args[i+1], "named -c"
+		t := namedChroot(namedArg(args, "-t"))
+		if c := namedArg(args, "-c"); c != "" {
+			if !path.IsAbs(c) {
+				t = "" // relative to named's working directory, not joined to the chroot
 			}
-			if strings.HasPrefix(a, "-c") && len(a) > 2 {
-				return a[2:], "named -c"
-			}
+			return c, t, "named -c"
+		}
+		if chroot == "" {
+			chroot = t
 		}
 	}
 	if !found {
-		return "", ""
+		return "", "", ""
 	}
 	out, err := namedVersionOutput()
 	if err != nil {
-		return "", ""
+		return "", "", ""
 	}
 	for _, line := range bytes.Split(out, []byte("\n")) {
 		if k, v, ok := strings.Cut(string(line), ":"); ok && strings.TrimSpace(k) == "named configuration" {
-			return strings.TrimSpace(v), "named -V default"
+			return strings.TrimSpace(v), chroot, "named -V default"
 		}
 	}
-	return "", ""
+	return "", "", ""
+}
+
+// namedArg is the value of one of named's options, given as "-t DIR" or
+// "-tDIR"; "" when absent.
+func namedArg(args []string, flag string) string {
+	for i, a := range args {
+		if a == flag && i+1 < len(args) {
+			return args[i+1]
+		}
+		if strings.HasPrefix(a, flag) && len(a) > len(flag) {
+			return a[len(flag):]
+		}
+	}
+	return ""
+}
+
+// namedChroot is a -t directory as CHROOT takes it: absolute and clean,
+// "" for none or for "/".
+func namedChroot(t string) string {
+	if !path.IsAbs(t) {
+		return ""
+	}
+	if t = path.Clean(t); t == "/" {
+		return ""
+	}
+	return t
 }
 
 // namedUIDs are the uids a real named runs as: root, which starts it, and

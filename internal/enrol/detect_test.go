@@ -229,3 +229,54 @@ func TestDetectSourcePowerDNSBareAPIInIncludeDir(t *testing.T) {
 		t.Fatalf("got %+v", d)
 	}
 }
+
+// Plesk on Debian 12 (Plesk Obsidian 18.0.82, measured): named runs as
+// `named -f -t /var/named/run-root -c /etc/named.conf -u bind -n 2`, so its
+// config is /var/named/run-root/etc/named.conf, while Debian's own unused
+// /etc/bind/named.conf sits beside it. Without Plesk's /etc/named.conf link
+// (here absent) the running named's -t still gives the chroot.
+func TestDetectSourceRunningNamedChroot(t *testing.T) {
+	stub := func(t *testing.T, out string) {
+		t.Helper()
+		old := namedVersionOutput
+		namedVersionOutput = func() ([]byte, error) { return []byte(out), nil }
+		t.Cleanup(func() { namedVersionOutput = old })
+	}
+	tests := []struct{ name, cmdline, version, chroot string }{
+		{"plesk -t -c", "/usr/sbin/named\x00-f\x00-t\x00/var/named/run-root\x00-c\x00/etc/named.conf\x00-u\x00bind\x00-n\x002\x00", "", "/var/named/run-root"},
+		{"joined -t", "/usr/sbin/named\x00-t/var/named/run-root/\x00-c/etc/named.conf\x00", "", "/var/named/run-root"},
+		{"-t and the default config", "/usr/sbin/named\x00-t\x00/var/named/run-root\x00-u\x00bind\x00", "  named configuration:  /etc/named.conf\n", "/var/named/run-root"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			withRoot(t, map[string]string{
+				"/var/named/run-root/etc/named.conf": "options { directory \"/var\"; };",
+				"/etc/bind/named.conf":               "",
+				"/etc/passwd":                        "root:x:0:0::/root:/bin/sh\nbind:x:106:114::/var/cache/bind:/usr/sbin/nologin\n",
+				"/proc/40488/comm":                   "named\n",
+				"/proc/40488/cmdline":                tt.cmdline,
+				"/proc/40488/status":                 "Name:\tnamed\nUid:\t106\t106\t106\t106\n",
+			})
+			stub(t, tt.version)
+			d, err := DetectSource()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d.ZonesFile != "/var/named/run-root/etc/named.conf" || d.Chroot != tt.chroot {
+				t.Fatalf("got ZONES_FILE %s CHROOT %q, want /var/named/run-root/etc/named.conf %q (notes %q)", d.ZonesFile, d.Chroot, tt.chroot, d.Notes)
+			}
+			if !strings.Contains(strings.Join(d.Notes, "\n"), "chrooted in /var/named/run-root") {
+				t.Fatalf("notes %q don't name the chroot", d.Notes)
+			}
+		})
+	}
+}
+
+// A -t of "/" or a relative one is no chroot.
+func TestNamedChroot(t *testing.T) {
+	for in, want := range map[string]string{"": "", "/": "", "//": "", "run-root": "", "/var/named/run-root/": "/var/named/run-root", "/var/named/../named/run-root": "/var/named/run-root"} {
+		if got := namedChroot(in); got != want {
+			t.Errorf("namedChroot(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
