@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -74,16 +75,35 @@ func retryDenied(read func(context.Context, string) (*zonefile.Canonical, error)
 	}
 }
 
+// How long the write-back's zone read waits for a zone whose files are
+// being written (source.ErrUnsettled, D-46), and how often it looks again.
+// Past settleWait the edit is answered conflict (writeback.ErrZoneChanging),
+// never checked against a half-written zone.
+var settleWait, settleStep = 20 * time.Second, time.Second
+
 // zoneReader reads a zone as a push would (listing, then the source's read
 // and the canonical form), for the write-back's conflict check (D-36).
 func zoneReader(src source.Source) func(ctx context.Context, zone string) (*zonefile.Canonical, error) {
 	return func(ctx context.Context, zone string) (*zonefile.Canonical, error) {
-		ref, err := findZone(ctx, src, zone)
-		if err != nil {
-			return nil, err
+		deadline := time.Now().Add(settleWait)
+		for {
+			ref, err := findZone(ctx, src, zone)
+			if err != nil {
+				return nil, err
+			}
+			c, _, err := engine.Prepare(ctx, src, ref)
+			if !errors.Is(err, source.ErrUnsettled) {
+				return c, err
+			}
+			if time.Now().Add(settleStep).After(deadline) {
+				return nil, fmt.Errorf("%w: %v", writeback.ErrZoneChanging, err)
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(settleStep):
+			}
 		}
-		c, _, err := engine.Prepare(ctx, src, ref)
-		return c, err
 	}
 }
 

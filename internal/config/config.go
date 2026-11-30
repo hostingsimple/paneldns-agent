@@ -47,6 +47,14 @@ type Config struct {
 	PDNSAPIKeyFile string   // PDNS_API_KEY_FILE
 	OwnersFile     string   // OWNERS_FILE
 	Exclude        []string // EXCLUDE, glob patterns
+	// ZoneSettle is the settle window, in seconds (D-46): a BIND zone whose
+	// file, journal or $INCLUDE changed more recently is read on a later
+	// scan. 0 turns it off.
+	ZoneSettle int // ZONE_SETTLE
+	// PDNSReread is how often, in seconds, a PowerDNS API zone whose serial
+	// didn't change is read again (D-46): panels such as CyberPanel change
+	// records without bumping it. 0 reads only on a serial change.
+	PDNSReread int // PDNS_REREAD
 	// Writeback lets the agent make portal edits in the panel (D-36), and
 	// AccountEmails lets it report panel accounts' contact emails (D-37).
 	// Both are off unless the server's admin sets them here: PanelDNS can
@@ -63,8 +71,17 @@ type Config struct {
 var Keys = []string{
 	"PANELDNS_URL", "INTERVAL", "RESYNC", "LOG_LEVEL", "ZONE_SOURCE",
 	"ZONES_FILE", "CHROOT", "VIEW", "PDNS_API_URL", "PDNS_API_KEY_FILE",
-	"OWNERS_FILE", "EXCLUDE", "WRITEBACK", "ACCOUNT_EMAILS",
+	"OWNERS_FILE", "EXCLUDE", "ZONE_SETTLE", "PDNS_REREAD", "WRITEBACK", "ACCOUNT_EMAILS",
 }
+
+// Bounds on ZONE_SETTLE and PDNS_REREAD, in seconds.
+const (
+	DefaultZoneSettle = 3
+	MaxZoneSettle     = 60
+	DefaultPDNSReread = 180
+	MinPDNSReread     = 30
+	MaxPDNSReread     = 86400
+)
 
 // Defaults returns the configuration used for keys the file leaves out.
 func Defaults() Config {
@@ -76,6 +93,8 @@ func Defaults() Config {
 		ZonesFile:      "/etc/named.conf",
 		PDNSAPIURL:     "http://127.0.0.1:8081",
 		PDNSAPIKeyFile: StateDir + "/pdns-api-key",
+		ZoneSettle:     DefaultZoneSettle,
+		PDNSReread:     DefaultPDNSReread,
 	}
 }
 
@@ -179,7 +198,7 @@ func Parse(text string) (Config, error) {
 	for _, k := range []struct {
 		key string
 		dst *int
-	}{{"INTERVAL", &c.Interval}, {"RESYNC", &c.Resync}} {
+	}{{"INTERVAL", &c.Interval}, {"RESYNC", &c.Resync}, {"ZONE_SETTLE", &c.ZoneSettle}, {"PDNS_REREAD", &c.PDNSReread}} {
 		if v, ok := vals[k.key]; ok && v != "" {
 			n, err := strconv.Atoi(v)
 			if err != nil {
@@ -227,6 +246,12 @@ func (c *Config) Validate() error {
 	}
 	if c.Resync < c.Interval {
 		return fmt.Errorf("RESYNC: must be at least INTERVAL (%d)", c.Interval)
+	}
+	if c.ZoneSettle < 0 || c.ZoneSettle > MaxZoneSettle {
+		return fmt.Errorf("ZONE_SETTLE: must be 0 (off) to %d seconds", MaxZoneSettle)
+	}
+	if c.PDNSReread != 0 && (c.PDNSReread < MinPDNSReread || c.PDNSReread > MaxPDNSReread) {
+		return fmt.Errorf("PDNS_REREAD: must be 0 (serial changes only) or %d to %d seconds", MinPDNSReread, MaxPDNSReread)
 	}
 	switch c.LogLevel {
 	case "error", "warn", "info", "debug":

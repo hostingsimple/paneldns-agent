@@ -48,6 +48,14 @@ type BIND struct {
 	Compilezone   string
 	NoCompilezone bool
 
+	// Settle is the settle window (ZONE_SETTLE, D-46): a zone whose file,
+	// journal or $INCLUDE was changed less than Settle ago is not read
+	// (ErrUnsettled) until a later scan. 0 turns the window off; the check
+	// that the files didn't change during the read is always made.
+	Settle time.Duration
+	// Now is the clock the settle window uses; nil is time.Now.
+	Now func() time.Time
+
 	// Seams for tests; nil means the real OS.
 	ReadFile func(string) ([]byte, error)
 	Stat     func(string) (fs.FileInfo, error)
@@ -326,12 +334,40 @@ func (b *BIND) Read(ctx context.Context, ref ZoneRef) ([]zonefile.RR, error) {
 	if strings.HasPrefix(z.Name, "-") {
 		return nil, fmt.Errorf("zone name %q starts with \"-\"; not read", z.Name)
 	}
+	// D-46: never a half-written zone. The zone file, its journal and the
+	// files it $INCLUDEs must have been still for the settle window before
+	// the read, and unchanged after it; otherwise the read is put off to a
+	// later scan, never reported as the zone's content.
+	before := b.stamps([]string{z.File, z.Journal})
+	if err := b.checkSettled(before); err != nil {
+		return nil, err
+	}
 	roots := b.includeRoots(conf)
 	if z.Format == "text" {
-		if err := b.checkIncludes(conf, z, roots); err != nil {
+		incs, err := b.checkIncludes(conf, z, roots)
+		if err != nil {
+			if p := b.changedSince(before); p != "" {
+				return nil, fmt.Errorf("%w: %s changed while it was read; it is read on a later scan", ErrUnsettled, p)
+			}
 			return nil, err
 		}
+		incBefore := b.stamps(incs)
+		if err := b.checkSettled(incBefore); err != nil {
+			return nil, err
+		}
+		before = append(before, incBefore...)
 	}
+	rrs, err := b.readZone(ctx, conf, z, roots)
+	// A read that failed while the files changed (named-compilezone's "has
+	// no NS records" on a file cut short) is put off too, not reported.
+	if p := b.changedSince(before); p != "" {
+		return nil, fmt.Errorf("%w: %s changed while it was read; it is read on a later scan", ErrUnsettled, p)
+	}
+	return rrs, err
+}
+
+// readZone reads z with named-compilezone, or the built-in parser.
+func (b *BIND) readZone(ctx context.Context, conf *namedconf.Conf, z namedconf.Zone, roots []string) ([]zonefile.RR, error) {
 	origin := z.Name
 	if bin := b.CompilezonePath(); bin != "" {
 		out, err := b.compile(ctx, CompileArgs(bin, conf, z))
@@ -412,9 +448,11 @@ func includeAllowed(target string, roots []string) (string, error) {
 // checkIncludes follows $INCLUDE through a text zone file and the files it
 // includes (as named-compilezone will) and refuses the zone when one is
 // not allowed. Files that don't exist or can't be opened are left to
-// named-compilezone, which reports them.
-func (b *BIND) checkIncludes(conf *namedconf.Conf, z namedconf.Zone, roots []string) error {
+// named-compilezone, which reports them. It returns the included files
+// found (for the settle window, D-46).
+func (b *BIND) checkIncludes(conf *namedconf.Conf, z namedconf.Zone, roots []string) ([]string, error) {
 	seen := map[string]bool{z.File: true}
+	var found []string
 	var walk func(file, root string, depth int) error
 	walk = func(file, root string, depth int) error {
 		var data []byte
@@ -457,13 +495,17 @@ func (b *BIND) checkIncludes(conf *namedconf.Conf, z namedconf.Zone, roots []str
 				continue
 			}
 			seen[p] = true
+			found = append(found, p)
 			if err := walk(p, root, depth+1); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	return walk(z.File, "", 0)
+	if err := walk(z.File, "", 0); err != nil {
+		return nil, err
+	}
+	return found, nil
 }
 
 func (b *BIND) compile(ctx context.Context, argv []string) ([]byte, error) {

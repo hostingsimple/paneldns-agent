@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"mime"
 	"net/http"
@@ -46,8 +47,47 @@ type PowerDNS struct {
 	NoAXFR   bool
 	Run      func(ctx context.Context, argv []string) (stdout, stderr []byte, err error)
 
+	// Reread is how often a zone whose serial didn't change is read again
+	// (PDNS_REREAD, D-46); 0 reads a zone only when its serial changes.
+	// Panels that write PowerDNS's database directly can change records
+	// without bumping either serial (measured on CyberPanel 3.0: adding and
+	// deleting records left serial and edited_serial at 1), and the API has
+	// no other change marker (no counter, ETag or hash; the zone object's
+	// serial, notified_serial and edited_serial are all it gives:
+	// https://doc.powerdns.com/authoritative/http-api/zone.html). A re-read
+	// costs one export; the canonical hash comparison stops a push when
+	// nothing changed.
+	Reread time.Duration
+	// Now is the clock the re-read schedule uses; nil is time.Now.
+	Now func() time.Time
+
 	mu  sync.Mutex
 	key string
+}
+
+// MaxRereadsPerMinute bounds the re-reads of zones whose serial didn't
+// change: with many zones the period is stretched so that, on average, no
+// more than this many are read a minute (10,000 zones: about every 17
+// minutes). A serial change is always read on the next scan.
+const MaxRereadsPerMinute = 600
+
+// rereadPeriod is the re-read period for n zones (0: off).
+func (p *PowerDNS) rereadPeriod(n int) time.Duration {
+	if p.Reread <= 0 {
+		return 0
+	}
+	return max(p.Reread, time.Duration(n)*time.Minute/MaxRereadsPerMinute)
+}
+
+// rereadSlot numbers the period a zone is in. Each zone's periods start at
+// its own offset (a hash of its name), so the re-reads are spread over the
+// period instead of all falling in one scan.
+func rereadSlot(name string, now time.Time, period time.Duration) int64 {
+	secs := max(int64(period/time.Second), 1)
+	h := fnv.New64a()
+	h.Write([]byte(name))
+	phase := int64(h.Sum64() % uint64(secs))
+	return (now.Unix() + phase) / secs
 }
 
 // AXFRTimeout bounds one AXFR read.
@@ -183,6 +223,11 @@ func (p *PowerDNS) List(ctx context.Context) (*Listing, error) {
 		return nil, fmt.Errorf("PowerDNS zone list: %w", err)
 	}
 	out := &Listing{Backend: "powerdns-api"}
+	now := time.Now()
+	if p.Now != nil {
+		now = p.Now()
+	}
+	period := p.rereadPeriod(len(zs))
 	for _, z := range zs {
 		if !isPrimaryKind(z.Kind) {
 			out.Skipped++
@@ -192,11 +237,14 @@ func (p *PowerDNS) List(ctx context.Context) (*Listing, error) {
 			out.Warnings = append(out.Warnings, "PowerDNS listed a zone without id or name")
 			continue
 		}
-		out.Zones = append(out.Zones, ZoneRef{
-			Name:        normalize(z.Name),
-			Fingerprint: "s=" + strconv.FormatUint(uint64(z.Serial), 10) + ";e=" + strconv.FormatUint(uint64(z.EditedSerial), 10),
-			key:         z.ID,
-		})
+		name := normalize(z.Name)
+		fp := "s=" + strconv.FormatUint(uint64(z.Serial), 10) + ";e=" + strconv.FormatUint(uint64(z.EditedSerial), 10)
+		if period > 0 {
+			// D-46: the fingerprint also changes once a period, so the zone
+			// is read again even when the panel left the serial alone.
+			fp += ";r=" + strconv.FormatInt(rereadSlot(name, now, period), 10)
+		}
+		out.Zones = append(out.Zones, ZoneRef{Name: name, Fingerprint: fp, key: z.ID})
 	}
 	return out, nil
 }

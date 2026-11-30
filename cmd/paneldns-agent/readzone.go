@@ -13,6 +13,7 @@ import (
 
 	"github.com/hostingsimple/paneldns-agent/internal/config"
 	"github.com/hostingsimple/paneldns-agent/internal/protocol"
+	"github.com/hostingsimple/paneldns-agent/internal/writeback"
 	"github.com/hostingsimple/paneldns-agent/internal/zonefile"
 )
 
@@ -29,6 +30,10 @@ import (
 type readZoneOutput struct {
 	Lines []string `json:"lines"`
 }
+
+// changingMarker starts read-zone's error when the zone's files kept
+// changing for the whole wait (writeback.ErrZoneChanging, D-46).
+const changingMarker = "changing:"
 
 // Caps on what the helper takes from the child.
 const (
@@ -71,6 +76,11 @@ func cmdReadZone(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	c, err := zoneReader(src)(context.Background(), zone)
+	if errors.Is(err, writeback.ErrZoneChanging) {
+		// The helper answers the edit conflict on this marker (D-46).
+		fmt.Fprintln(stderr, "read-zone:", changingMarker, err)
+		return 1
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, "read-zone:", err)
 		return 1
@@ -90,6 +100,9 @@ func parseReadZone(stdout, stderr []byte, runErr error) (*zonefile.Canonical, er
 		msg := childMessage(stderr)
 		if msg == "" {
 			msg = childMessage([]byte(runErr.Error()))
+		}
+		if rest, ok := strings.CutPrefix(msg, changingMarker); ok {
+			return nil, fmt.Errorf("%w (%s)", writeback.ErrZoneChanging, strings.TrimSpace(rest))
 		}
 		return nil, errors.New(msg)
 	}

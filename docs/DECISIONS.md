@@ -1664,3 +1664,95 @@ mode, which enrol and `fix-acls` report. The list lags named.conf by the settle 
 seconds measured on Plesk), or up to ten minutes for a change the path unit doesn't watch (an
 include moved to a new directory): a new zone is synced late, and a removed one keeps its last
 content at PanelDNS meanwhile, never counted as deleted early.
+
+## D-46 Settle window for zone files; PowerDNS zones re-read without a serial change (D-11, D-14, D-36)
+
+**Question** (lab regression, 2026-11-30). Two panels change a zone in ways the D-11
+fingerprint handles badly.
+
+- *HestiaCP writes zone files in place, a record at a time.* `update_domain_zone`
+  (`/usr/local/hestia/func/domain.sh`, about line 579) truncates the file with `> "$zn_conf"`
+  and appends one record per loop iteration; an edit of a 23-record zone took 7.3 s. The engine
+  saw the fingerprint (size and mtime) change and read at once: in 60 `read-zone` calls during a
+  `v-add-dns-record`, 50 read the old complete zone, 7 failed in named-compilezone ("has no NS
+  records") and 3 were *accepted* with only the SOA and one NS (already carrying the new serial),
+  which would have been pushed and served without the zone's A, MX and TXT records until the next
+  change.
+- *CyberPanel never bumps the SOA serial.* The PowerDNS API source's fingerprint was
+  `s=<serial>;e=<edited_serial>` only; CyberPanel's record add and delete write PowerDNS's
+  database directly and left both at 1, so its edits waited for the next RESYNC (6 hours).
+
+**Decision.**
+
+- **Settle window (BIND).** A zone whose file, journal or any file it `$INCLUDE`s was changed
+  less than `ZONE_SETTLE` seconds ago (default 3, 0 turns it off, at most 60) is not read on this
+  scan: the read answers `source.ErrUnsettled`. "Changed" is the later of mtime and ctime; ctime
+  can't be set back by a writer, so `touch -d` doesn't make a file look settled. A file time more
+  than the window in the future is a clock set back, not a write, and doesn't hold the zone. The
+  clock is injectable (`BIND.Now`).
+- **Re-stat after the read.** Whatever the window, the size, mtime, ctime, device and inode of
+  the zone file, the journal and each `$INCLUDE` are taken before the read and compared after it
+  (named-compilezone's run, or the built-in parser's); any difference, a file that appeared or
+  went away included, discards the read as `ErrUnsettled` ("changed while it was read"), also
+  when the read itself failed (the "no NS records" case). A file renamed into place has a new
+  inode and counts as a change. A zone file missing before and after is still the read error it
+  always was.
+- **What the engine does with `ErrUnsettled`.** Nothing changes for the zone: its last
+  fingerprint, hash, acknowledgement and error stay, so it is neither pushed from a half-written
+  file nor reported, and it stays in the listing, so it is never counted as deleted (D-14: a
+  deferral is not a disappearance). The next scan comes `DeferredRescan` (10 s) later instead of
+  a whole `INTERVAL`. A zone whose files keep changing for `MaxDeferral` (5 minutes, such as a
+  zone with constant dynamic updates) is reported as a read error ("its files have kept changing
+  for ...", keeping its last content at PanelDNS) and goes back to the normal interval; it is read
+  as soon as it is still for the window. A zone that needed a re-read for its push (cache miss) is
+  skipped for that cycle the same way.
+- **The write-back's conflict check** (D-36, D-44) reads through the same path. It waits for an
+  unsettled zone, looking again every second for up to 20 s; past that it answers the edit
+  `conflict` ("the zone is being changed on the panel right now; try the edit again"), never
+  checking an edit against a half-written zone. On cPanel the root helper's read is
+  `read-zone` in the agent's sandbox: `read-zone` waits the same way and marks this case with
+  `read-zone: changing:`, which the helper turns into the same conflict.
+- **PowerDNS API zones are re-read on a schedule** (`PDNS_REREAD`, seconds, default 180, 0 for
+  serial changes only, else 30 to 86,400). The PowerDNS API has no change marker other than the
+  serials: the zone object carries `serial`, `notified_serial` and `edited_serial`, and no change
+  counter, ETag or content hash
+  ([zone.html](https://doc.powerdns.com/authoritative/http-api/zone.html); GET
+  `/servers/{id}/zones` takes `dnssec=false`, which the agent sends, to make the listing "a lot
+  faster"). So the fingerprint also carries a re-read slot, `;r=<n>`, that changes once a period:
+  each zone's periods start at an offset of its own (an FNV hash of its name), so a scan re-reads
+  about `zones × INTERVAL / period` zones rather than all of them at once. A serial change is
+  still read on the next scan. The canonical hash comparison (D-11) stops a push when the re-read
+  finds nothing new, so the cost is one export (`GET .../zones/{id}/export`) and a parse per
+  re-read. With many zones the period stretches so that no more than 600 zones are re-read a
+  minute on average (1,800 zones or fewer keep 3 minutes; 10,000 zones about 17 minutes;
+  60,000 zones 100 minutes), always below RESYNC's 6 hours. Upgrading changes every PowerDNS
+  zone's fingerprint once, which only re-reads it.
+
+**Alternatives.** Fingerprinting PowerDNS zones from their RRsets (`GET .../zones/{id}` with
+`rrsets=true`) costs the same as the export it would avoid; `rrsets=false` returns no content
+marker. Waiting for HestiaCP's lock (`$HESTIA/data/queue`, or a `flock` on its user directory)
+would tie the agent to one panel's internals; the window works for any panel that writes in
+place. A longer default window would delay every edit; 3 s is ten times HestiaCP's measured gap
+between appends (0.3 s).
+
+**Tests.** `internal/source`: the window defers a just-written zone file, journal and include,
+reads after the window, ignores a clock set back, and is off at 0; a read during which the file
+changed is discarded whether named-compilezone succeeded or failed, and the next still read is
+taken; a missing zone file is still a read error; a zone file truncated and rewritten one record
+at a time by another goroutine (the test's clock, 0.3 s an append) is never read half-written.
+Linux: ctime holds a file whose mtime was set an hour back; a file renamed into place during the
+read is a change; the same goroutine rewrite on a real file with the real clock. `internal/engine`:
+an unsettled zone keeps its state, isn't pushed, reported or deleted and asks for an early
+rescan; one that never settles is reported after `MaxDeferral`; a PowerDNS zone whose serials
+stay at 1 is pushed within the period after a record is added, and re-reads that find nothing
+push nothing. `internal/source`: every zone's re-read slot changes once a period, spread over it;
+the period scales with the zone count. `cmd`: the write-back's read waits out an unsettled zone,
+answers `ErrZoneChanging` past the wait, the helper recognises `read-zone`'s marker, and Verify
+answers `conflict`.
+
+**Residual risk.** A panel that pauses for longer than the window in the middle of rewriting a
+file, and writes nothing during the agent's read, can still be read half-written; 3 s is ten
+times HestiaCP's measured gap, and `ZONE_SETTLE` can be raised. A zone changed continuously
+(dynamic updates every few seconds) is read only in a quiet moment and is reported after five
+minutes. PowerDNS zones edited without a serial change reach PanelDNS within the re-read period
+(3 minutes by default, longer on servers with more than 1,800 zones), not at once.

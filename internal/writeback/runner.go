@@ -214,6 +214,9 @@ func Verify(ctx context.Context, w protocol.Writeback, owners Owners, read func(
 		return failed(w, fail(CodeNotOwner, "the panel doesn't list %s as the zone's owner", w.Owner))
 	}
 	c, err := read(ctx, w.Zone)
+	if errors.Is(err, ErrZoneChanging) {
+		return result(w, protocol.WritebackConflict, "", "the zone is being changed on the panel right now; try the edit again")
+	}
 	if err != nil {
 		return failed(w, fail(CodeRefusedByPanel, "the zone can't be read: %v", err))
 	}

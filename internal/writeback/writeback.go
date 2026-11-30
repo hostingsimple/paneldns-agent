@@ -15,6 +15,7 @@ package writeback
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/netip"
 	"regexp"
@@ -62,6 +63,12 @@ type Failure struct {
 }
 
 func (f *Failure) Error() string { return f.Code + ": " + f.Message }
+
+// ErrZoneChanging means the zone couldn't be read for the conflict check
+// because the panel was writing its files (source.ErrUnsettled, D-46) for
+// longer than the reader waits. The edit is answered conflict: the set may
+// be changing, and PanelDNS asks the client to try again.
+var ErrZoneChanging = errors.New("the zone is being changed on the panel")
 
 func fail(code, format string, a ...any) *Failure {
 	return &Failure{Code: code, Message: fmt.Sprintf(format, a...)}

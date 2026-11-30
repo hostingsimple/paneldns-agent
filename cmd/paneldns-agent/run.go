@@ -63,9 +63,11 @@ func newLogger(level string, w io.Writer) *slog.Logger {
 func newSource(cfg config.Config, stateDir string) (source.Source, error) {
 	switch cfg.ZoneSource {
 	case config.SourceBIND:
-		return &source.BIND{ConfFile: cfg.ZonesFile, Chroot: cfg.Chroot, View: cfg.View, ZoneList: zonelist.Path(stateDir)}, nil
+		return &source.BIND{ConfFile: cfg.ZonesFile, Chroot: cfg.Chroot, View: cfg.View, ZoneList: zonelist.Path(stateDir),
+			Settle: time.Duration(cfg.ZoneSettle) * time.Second}, nil
 	case config.SourcePowerDNSAPI:
-		return &source.PowerDNS{BaseURL: cfg.PDNSAPIURL, KeyFile: cfg.PDNSAPIKeyFile}, nil
+		return &source.PowerDNS{BaseURL: cfg.PDNSAPIURL, KeyFile: cfg.PDNSAPIKeyFile,
+			Reread: time.Duration(cfg.PDNSReread) * time.Second}, nil
 	}
 	return nil, fmt.Errorf("ZONE_SOURCE %q is not supported", cfg.ZoneSource)
 }

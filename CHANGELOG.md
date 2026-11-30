@@ -54,6 +54,22 @@ Measured on a Plesk lab server (Plesk Obsidian 18.0.82.5, Debian 12, BIND 9.18 c
 
 ### Fixed
 
+- **A zone file being rewritten is never read half-written (D-46).** HestiaCP rewrites a zone file
+  in place, truncating it and appending one record at a time (7.3 s for 23 records, measured);
+  the agent read it as soon as its size and mtime changed, and 3 of 60 reads during an edit were
+  accepted with only the SOA and one NS, which would have been pushed and served without the
+  zone's other records. A BIND zone whose file, journal or `$INCLUDE` changed less than
+  `ZONE_SETTLE` seconds ago (new key, default 3; mtime or ctime) is now read on a later scan, 10 s
+  later rather than a whole interval, and a read during which any of them changed (size, mtime,
+  ctime or inode) is discarded. Neither is reported or counted as a deletion; a zone whose files
+  keep changing for 5 minutes is reported as a read error and keeps its last content. The
+  write-back's conflict check waits up to 20 s for such a zone, then answers `conflict`.
+- **PowerDNS API zones are read again even when their serial didn't change (D-46).** CyberPanel
+  adds and deletes records without bumping the SOA serial or `edited_serial`, so its edits waited
+  for the next full inventory (6 hours). Each zone is now also re-read every `PDNS_REREAD` seconds
+  (new key, default 180; 0 restores serial-only), spread over the period and stretched on servers
+  with more than 1,800 zones so that at most 600 zones are re-read a minute; nothing is pushed
+  when a re-read finds no change. A serial change is still read on the next scan.
 - **Portal edits on a panel the agent can't write to answer `unsupported` (D-36).** On Plesk,
   and on any server without an owner file, the owner check ran first and answered `not_owner`
   ("this server reports no panel owners"), and an edit of a type the portal can't change answered

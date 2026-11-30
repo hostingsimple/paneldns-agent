@@ -18,9 +18,36 @@ func TestSampleConfigParses(t *testing.T) {
 		LogLevel: "info", ZoneSource: "bind", ZonesFile: "/etc/named.conf",
 		PDNSAPIURL: "http://127.0.0.1:8081", PDNSAPIKeyFile: "/var/lib/paneldns-agent/pdns-api-key",
 		OwnersFile: "/etc/userdomains", Exclude: []string{"*.local", "server-hostname.example.net"},
+		ZoneSettle: DefaultZoneSettle, PDNSReread: DefaultPDNSReread,
 	}
 	if !reflect.DeepEqual(c, want) {
 		t.Fatalf("got %+v\nwant %+v", c, want)
+	}
+}
+
+// Every ZONE_SOURCE the sample file's comment offers is one Load takes (it
+// listed pdnsutil, which Validate refuses).
+func TestSampleZoneSourceCommentListsOnlyAcceptedSources(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "packaging", "paneldns-agent.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var comment string
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(line, "ZONE_SOURCE=") {
+			_, comment, _ = strings.Cut(line, "#")
+		}
+	}
+	comment, _, _ = strings.Cut(comment, "(")
+	srcs := strings.Split(comment, "|")
+	if len(srcs) < 2 {
+		t.Fatalf("no sources in the comment %q", comment)
+	}
+	for _, src := range srcs {
+		src = strings.TrimSpace(src)
+		if _, err := Parse("PANELDNS_URL=https://app.example.com\nZONE_SOURCE=" + src + "\n"); err != nil {
+			t.Errorf("the sample offers ZONE_SOURCE=%s, which is refused: %v", src, err)
+		}
 	}
 }
 
@@ -77,6 +104,20 @@ func TestParse(t *testing.T) {
 		{name: "pdns api zone", text: base + "ZONE_SOURCE=powerdns-api\nPDNS_API_URL=http://[fe80::1%25lo]:8081\n", wantErr: "loopback"},
 		{name: "pdns api user info", text: base + "ZONE_SOURCE=powerdns-api\nPDNS_API_URL=http://u:p@127.0.0.1:8081\n", wantErr: "user info"},
 		{name: "pdns api 127/8", text: base + "ZONE_SOURCE=powerdns-api\nPDNS_API_URL=http://127.0.0.2:8081\n"},
+		{name: "settle and reread defaults", text: base, check: func(t *testing.T, c Config) {
+			if c.ZoneSettle != 3 || c.PDNSReread != 180 {
+				t.Fatalf("settle %d reread %d", c.ZoneSettle, c.PDNSReread)
+			}
+		}},
+		{name: "settle off, reread off", text: base + "ZONE_SETTLE=0\nPDNS_REREAD=0\n", check: func(t *testing.T, c Config) {
+			if c.ZoneSettle != 0 || c.PDNSReread != 0 {
+				t.Fatalf("settle %d reread %d", c.ZoneSettle, c.PDNSReread)
+			}
+		}},
+		{name: "settle too long", text: base + "ZONE_SETTLE=61\n", wantErr: "ZONE_SETTLE"},
+		{name: "settle negative", text: base + "ZONE_SETTLE=-1\n", wantErr: "ZONE_SETTLE"},
+		{name: "reread too short", text: base + "PDNS_REREAD=10\n", wantErr: "PDNS_REREAD"},
+		{name: "reread too long", text: base + "PDNS_REREAD=86401\n", wantErr: "PDNS_REREAD"},
 		{name: "relative zones file", text: base + "ZONES_FILE=named.conf\n", wantErr: "absolute"},
 		{name: "bad exclude", text: base + "EXCLUDE=[a\n", wantErr: "EXCLUDE"},
 		{name: "no equals", text: base + "JUNK\n", wantErr: "KEY=VALUE"},
