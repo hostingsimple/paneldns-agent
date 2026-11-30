@@ -4,6 +4,63 @@ All notable changes to this project are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+Hardening for 1.0.0: the write-back helper's values, zone read and sandbox measured on a cPanel
+server, links below the zone directories, inherited ACLs, and the PowerDNS API address.
+
+### Security
+
+- **Every value the write-back helper passes to `whmapi1` is percent-encoded (D-42).** Measured
+  on cPanel & WHM 11.138: `whmapi1` joins its `key=value` arguments into one query string, splits
+  it at `&` and URI-decodes each part, so an `&` in a TXT or CAA value ended the value and started
+  an argument of its own (`&type=NS` reached cPanel as a parameter). Every byte but letters,
+  digits, `-`, `.`, `_` and `~` is now encoded, in every value; TXT values with `"`, `%22`, `+`,
+  `%`, `&`, `;`, non-ASCII text and over 255 bytes were checked on the lab server to come back
+  unchanged from `dumpzone` and from the zone file as a push reads it.
+- **The write-back helper reads the zone as the agent user (D-44).** Its conflict check no longer
+  has root read named.conf, the zone file, its `$INCLUDE`s or named-compilezone's output: it
+  starts `paneldns-agent read-zone` as the agent user inside the agent service's own sandbox
+  (`systemd-run`, as `--check` as root does) and compares the record set's hash from that
+  child's output, capped. Without the sandbox the edit isn't made. The child's error reaches the
+  result as one printable line of at most 200 bytes, and every result message is printable UTF-8.
+- **The write-back helper's unit is narrowed to what `whmapi1` was measured to need (D-42):**
+  `ProtectSystem=strict` with only the agent's state directory writable (`accounts/` read-only),
+  `CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH`, private `/tmp` and
+  devices, no home directories, `SystemCallFilter=@system-service`, no namespaces, no setuid,
+  no writable executable memory. `whmapi1` hands each edit to cPanel's `dnsadmin` service over its
+  socket; `dnsadmin` writes the zone and reloads the nameserver.
+- **`$INCLUDE` targets are read without following symbolic links** at any component below the
+  allowed directory (named's directory or a zone directory they are in), by the agent and the
+  write-back helper's agent-user read. A link there is refused, never followed.
+- **New state files get exactly their mode.** Files and directories the agent and the root helpers
+  create in their state directories (and every file written through the agent's atomic writer)
+  have any ACL inherited from a default ACL removed and their mode set exactly: with a default
+  ACL the kernel ignores the umask, and its named entries could read a 0640 result or export.
+  `prepare-state` removes a default ACL from `/var/lib/paneldns-agent` itself.
+- **`PDNS_API_URL` must be a loopback address literal (D-44).** `localhost` and other names are
+  refused when the config is loaded: the check of who owns the API socket is made for one
+  address, and a name can be dialled at another (`::1` instead of `127.0.0.1`).
+
+### Fixed
+
+- **Long TXT updates on cPanel.** `editzonerecord` mangles a TXT value of more than one
+  character-string (over 255 bytes): a quote moved and characters were lost, measured on WHM
+  11.138. Such an update is now made as `removezonerecord` and `addzonerecord`, which stores it
+  exactly; when the add fails the old record is put back.
+
+### Changed
+
+- **Upgrading:** a hand-written `PDNS_API_URL=http://localhost:PORT` stops the agent at start with
+  a message; write `http://127.0.0.1:PORT` (or `http://[::1]:PORT`). Enrol has always written an
+  address.
+- **Portal edits on cPanel need the ACL watcher** (`paneldns-agent-acl.path`, which enrol turns
+  on): cPanel writes the zone file anew, without the agent's ACL, on every edit, and the helper now
+  reads the zone with the agent's access. A second edit to the same zone in one run waits up to 15
+  seconds for the watcher.
+- `internal/writeback/cpanel_lab_test.go` (build tag `lab`, never in CI) is the round-trip test
+  run by hand on a cPanel lab server.
+
 ## [0.1.12] - 2026-11-30
 
 Hardening from a second review of the root helpers.

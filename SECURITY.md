@@ -28,6 +28,10 @@ vulnerability:
 - It opens no listening socket.
 - It reads zone data and the panel's owner file only. It never writes zone files, named
   configuration or panel data, and never reads rndc or TSIG key files.
+- It talks to the PowerDNS API only at a loopback address literal, after checking that root or
+  the PowerDNS user owns the socket there.
+- Its root helpers never parse zone data: the write-back helper has the agent user read the zone,
+  inside the agent service's sandbox, and passes `whmapi1` only checked, percent-encoded values.
 - It never downloads or runs code; updates come only through the OS package manager.
 - Its private key is generated on the server, stored with mode 0600, and never sent anywhere.
   PanelDNS stores only the public key.
