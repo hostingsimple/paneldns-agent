@@ -53,15 +53,24 @@ var sandboxKeys = map[string]bool{
 // goes without them. Checked against bus-unit-util.c at each tag and NEWS:
 //
 //	RestrictSUIDSGID   242  NEWS "CHANGES WITH 242"; absent from v239-v241
+//	LockPersonality    242  upstream has it from v239, but RHEL 8's 239
+//	                        (redhat-plumbers/systemd-rhel8, rhel-8.10.0,
+//	                        bus-unit-util.c) backported RestrictSUIDSGID
+//	                        without a comma, joining the two names into one,
+//	                        so its systemd-run takes neither (measured in CI:
+//	                        "Unknown assignment: LockPersonality=yes" on Alma
+//	                        and Rocky 8); upstream 240 and 241 have it, so
+//	                        leaving it out there too is only cautious
 //	ProtectHostname    242  NEWS "CHANGES WITH 242"; absent from v239-v241
 //	ProtectKernelLogs  244  NEWS "CHANGES WITH 244"; absent from v243
 //	ProtectClock       245  NEWS "CHANGES WITH 245"; absent from v244
 //	ProtectProc        247  NEWS "CHANGES WITH 247"; absent from v246
 //	ProcSubset         247  NEWS "CHANGES WITH 247"; absent from v246
 //
-// Every other key in sandboxKeys is in bus-unit-util.c from v239 on.
+// Every other key in sandboxKeys is in bus-unit-util.c from v239 on, also
+// in RHEL 8's.
 var sinceVersion = map[string]int{
-	"RestrictSUIDSGID": 242, "ProtectHostname": 242, "ProtectKernelLogs": 244, "ProtectClock": 245,
+	"RestrictSUIDSGID": 242, "LockPersonality": 242, "ProtectHostname": 242, "ProtectKernelLogs": 244, "ProtectClock": 245,
 	"ProtectProc": 247, "ProcSubset": 247,
 }
 

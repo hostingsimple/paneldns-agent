@@ -1281,8 +1281,11 @@ replaces D-41's view that the write-back spool needed nothing more.
   later version are left out on older systemd, as the service itself goes without them:
   `RestrictSUIDSGID` and `ProtectHostname` from 242, `ProtectKernelLogs` 244, `ProtectClock` 245,
   `ProtectProc` and `ProcSubset` 247 (each checked in `bus-unit-util.c` at the tags and in NEWS;
-  every other setting passed is there from 239). Measured in CI: 239 refused
-  `RestrictSUIDSGID=yes`. `IPAddressAllow=`/`IPAddressDeny=` are passed one prefix per value, the
+  every other setting passed is there from 239). `LockPersonality` too is left out before 242:
+  upstream 239 takes it, but RHEL 8's 239 backported `RestrictSUIDSGID` without a comma, which
+  joins the two names, so its systemd-run takes neither. Measured in CI on Alma and Rocky 8:
+  `Unknown assignment` for `RestrictSUIDSGID=yes`, then for `LockPersonality=yes`. There, and only
+  there, the child goes without those two (NoNewPrivileges= still stops setuid programs). `IPAddressAllow=`/`IPAddressDeny=` are passed one prefix per value, the
   names `any`, `localhost`, `link-local` and `multicast` as their prefixes
   (systemd.resource-control(5)): systemd-run takes a name only as the whole value and 239's one
   prefix per value (252 refused `localhost` inside the list). Continued lines are joined, as

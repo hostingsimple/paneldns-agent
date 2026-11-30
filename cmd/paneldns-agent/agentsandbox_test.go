@@ -117,12 +117,13 @@ func TestSandboxRefusals(t *testing.T) {
 }
 
 // v239Client are the properties systemd 239's systemd-run takes of the
-// ones the child may get (src/shared/bus-unit-util.c at v239); anything else
-// there is "Unknown assignment" (CI: RestrictSUIDSGID=yes on Alma and
-// Rocky 8).
+// ones the child may get, as RHEL 8 ships it (redhat-plumbers/systemd-rhel8
+// bus-unit-util.c: upstream v239 less LockPersonality, which a backport
+// broke); anything else there is "Unknown assignment" (CI on Alma and
+// Rocky 8: RestrictSUIDSGID=yes, then LockPersonality=yes).
 var v239Client = map[string]bool{
 	"AmbientCapabilities": true, "CapabilityBoundingSet": true, "Group": true, "IOSchedulingClass": true,
-	"IPAddressAllow": true, "IPAddressDeny": true, "InaccessiblePaths": true, "LockPersonality": true,
+	"IPAddressAllow": true, "IPAddressDeny": true, "InaccessiblePaths": true,
 	"MemoryDenyWriteExecute": true, "MemoryMax": true, "Nice": true, "NoNewPrivileges": true,
 	"PrivateDevices": true, "PrivateNetwork": true, "PrivateTmp": true, "PrivateUsers": true,
 	"ProtectControlGroups": true, "ProtectHome": true, "ProtectKernelModules": true,
