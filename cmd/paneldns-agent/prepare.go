@@ -41,6 +41,13 @@ func cmdPrepareState(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "paneldns-agent prepare-state: %s is not the agent user's directory\n", *stateDir)
 		return 1
 	}
+	// D-44 (review L-6): no default ACL on the state directory. With one,
+	// the kernel ignores the umask for what is created there and gives its
+	// named entries access up to each file's group bits.
+	if err := d.StripDefaultACL(); err != nil {
+		fmt.Fprintln(stderr, "paneldns-agent prepare-state:", err)
+		return 1
+	}
 	if err := safefs.Ensure(d, accounts.Dir, accounts.DirMode, rootUID, gid); err != nil {
 		fmt.Fprintln(stderr, "paneldns-agent prepare-state:", err)
 		return 1

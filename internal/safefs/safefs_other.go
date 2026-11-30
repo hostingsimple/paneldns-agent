@@ -74,3 +74,12 @@ func readBeneath(root string, parts []string, max int64) ([]byte, error) {
 	}
 	return ReadRegular(p, max)
 }
+
+// ExactMode off Linux: the mode only (no ACLs to remove).
+func ExactMode(f *os.File, perm fs.FileMode) error { return f.Chmod(perm) }
+
+// ExactMode fails off Linux.
+func (d *Dir) ExactMode(fs.FileMode) error { return ErrUnsupported }
+
+// StripDefaultACL fails off Linux.
+func (d *Dir) StripDefaultACL() error { return ErrUnsupported }

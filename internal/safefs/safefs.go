@@ -173,7 +173,7 @@ func Ensure(parent *Dir, name string, mode fs.FileMode, uid, gid int) error {
 	if err := d.Chown(uid, gid); err != nil {
 		return err
 	}
-	return d.Chmod(mode)
+	return d.ExactMode(mode)
 }
 
 // ErrLink is ReadBeneath's refusal of a symbolic link below its root.

@@ -12,6 +12,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+
+	"github.com/hostingsimple/paneldns-agent/internal/safefs"
 )
 
 // FormatVersion is bumped when state.json changes incompatibly; an
@@ -102,7 +104,10 @@ func WriteAtomic(path string, data []byte, mode fs.FileMode) error {
 			os.Remove(tmp)
 		}
 	}()
-	if err := f.Chmod(mode); err != nil {
+	// D-44 (review L-6): exactly mode, without an ACL the file inherited
+	// from a default ACL on dir (the kernel ignores the umask there, and the
+	// default ACL's named entries would read the file).
+	if err := safefs.ExactMode(f, mode); err != nil {
 		f.Close()
 		return err
 	}
