@@ -116,6 +116,8 @@ journalctl -u paneldns-agent-writeback.service --no-pager -o cat | tail -n 3
 [ "$(stat -c %U "$outbox/8.json")" = paneldns-agent ] || fail "result owned by $(stat -c '%U:%G' "$outbox/8.json"), not the agent user"
 as_agent cat "$outbox/8.json" | grep -q '"status":"failed"' || fail "the agent user can't read the result: $(ls -la "$outbox")"
 as_agent rm "$outbox/8.json" || fail "the agent user can't remove the result"
+# The helper's own record of the ids it made and today's counts (review L-2): root's alone.
+[ "$(stat -c '%a %U' /var/lib/paneldns-agent-writeback)" = "700 root" ] || fail "the helper's record directory: $(stat -c '%a %U' /var/lib/paneldns-agent-writeback 2>&1)"
 
 echo "== the helper never writes through a link the agent user planted (D-42)"
 # Root's file, and the agent's links to it at the result's names.

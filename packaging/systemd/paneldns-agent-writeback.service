@@ -14,7 +14,9 @@
 # whmapi1 rewrites cPanel's zone files and named's configuration and asks
 # cPanel to reload named, so the filesystem can't be made read-only here;
 # what it may run is limited instead: one program, by absolute path, with
-# arguments the helper built from checked values.
+# arguments the helper built from checked values. It also keeps its own
+# record of the edit ids it made and today's counts, and refuses a replayed
+# id or an edit over the caps whatever the agent spooled.
 
 [Unit]
 Description=PanelDNS agent: make portal edits in cPanel
@@ -28,6 +30,13 @@ TimeoutStartSec=10min
 User=root
 NoNewPrivileges=yes
 UMask=0077
+# The helper's own record of the edits it made and today's counts (the
+# replay check and the 200-a-day-per-zone and 2,000-a-day caps), root's
+# alone: the agent's copy of them is in its own state directory, which the
+# helper doesn't trust (D-42). Under root's /var/lib, so no other user can
+# put a link at the name.
+StateDirectory=paneldns-agent-writeback
+StateDirectoryMode=0700
 PrivateTmp=yes
 ProtectHome=yes
 # whmapi1 talks to cPanel's own services on this server only.

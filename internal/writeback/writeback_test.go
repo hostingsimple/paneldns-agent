@@ -98,6 +98,15 @@ func TestCheck(t *testing.T) {
 	if f := Check(expired, now); f == nil || f.Code != CodeExpired {
 		t.Errorf("expired: %v", f)
 	}
+	// R2-7: every edit PanelDNS sends expires, and within MaxLifetime; the
+	// root helper keeps applied ids until then.
+	for name, exp := range map[string]int64{"no expiry": 0, "negative": -1, "far ahead": now.Add(MaxLifetime + time.Hour).Unix()} {
+		w := edit("create", nil, a)
+		w.ExpiresAt = exp
+		if f := Check(w, now); f == nil || f.Code != CodeInvalid {
+			t.Errorf("%s: %v", name, f)
+		}
+	}
 }
 
 func TestNewSetAndPresentation(t *testing.T) {

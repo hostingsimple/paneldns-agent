@@ -23,6 +23,6 @@ if [ -d /run/systemd/system ]; then
 	systemctl daemon-reload >/dev/null 2>&1 || true
 fi
 if [ "${1:-}" = "purge" ]; then
-	rm -rf /var/lib/paneldns-agent
+	rm -rf /var/lib/paneldns-agent /var/lib/paneldns-agent-writeback
 fi
 exit 0

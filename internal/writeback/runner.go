@@ -188,9 +188,17 @@ func Verify(ctx context.Context, w protocol.Writeback, owners Owners, read func(
 }
 
 // ApplyOne verifies and makes one edit synchronously (the root helper).
-func ApplyOne(ctx context.Context, w protocol.Writeback, owners Owners, read func(context.Context, string) (*zonefile.Canonical, error), a Applier, now time.Time) protocol.WritebackResult {
+// admit, when not nil, runs once the edit passed Verify and before it is
+// made: the root helper's own replay set and caps (HelperStore.Admit), so a
+// refusal there means the panel is never touched.
+func ApplyOne(ctx context.Context, w protocol.Writeback, owners Owners, read func(context.Context, string) (*zonefile.Canonical, error), a Applier, now time.Time, admit func(protocol.Writeback, time.Time) error) protocol.WritebackResult {
 	if res := Verify(ctx, w, owners, read, now); res != nil {
 		return *res
+	}
+	if admit != nil {
+		if err := admit(w, now); err != nil {
+			return *applyFailed(w, err)
+		}
 	}
 	if _, err := a.Apply(ctx, w); err != nil {
 		return *applyFailed(w, err)

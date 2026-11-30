@@ -246,6 +246,7 @@ func cmdApplyWritebacks(args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("apply-writebacks", stderr)
 	configPath := fs.String("config", config.DefaultPath, "config file")
 	stateDir := fs.String("state-dir", config.StateDir, "state directory")
+	helperDir := fs.String("helper-state-dir", writeback.HelperStateDir, "the helper's own record (root 0700): ids it made and today's counts")
 	if fs.Parse(args) != nil {
 		return 2
 	}
@@ -283,6 +284,14 @@ func cmdApplyWritebacks(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "apply-writebacks: WRITEBACK is off in %s; %d spooled edits removed unread\n", *configPath, d)
 		return 0
 	}
+	// The helper's own replay set and caps, in a directory only root can
+	// write: the agent's record of them is the agent's to rewrite (review
+	// L-2). Unreadable: no edit is made, and the spool is left as it is.
+	record, err := writeback.OpenHelperStore(*helperDir, rootUID)
+	if err != nil {
+		fmt.Fprintln(stderr, "paneldns-agent apply-writebacks:", err)
+		return 1
+	}
 	edits, err := spool.Edits()
 	if err != nil {
 		fmt.Fprintln(stderr, "paneldns-agent apply-writebacks:", err)
@@ -315,7 +324,7 @@ func cmdApplyWritebacks(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "paneldns-agent apply-writebacks: edit", w.ID, ": no valid nonce; removed")
 			continue
 		}
-		res := writeback.ApplyOne(ctx, w, owners, zoneReader(src), applier, time.Now())
+		res := writeback.ApplyOne(ctx, w, owners, zoneReader(src), applier, time.Now(), record.Admit)
 		writeback.Audit(log, res, &w)
 		if err := spool.WriteResult(res); err != nil {
 			fmt.Fprintln(stderr, "paneldns-agent apply-writebacks: result of edit", w.ID, ":", err)
