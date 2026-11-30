@@ -148,6 +148,28 @@ HTTP 500), the agent reads that zone by AXFR from `127.0.0.1` instead. PowerDNS 
 loopback by default; keep `allow-axfr-ips` including `127.0.0.1` if you change it, and keep `dig`
 installed (`bind-utils` or `dnsutils`).
 
+## Plesk servers
+
+Plesk runs named chrooted in `/var/named/run-root` (`/etc/named.conf` is a link into it) and
+writes its rndc key into named.conf itself, so enrol stops with "named.conf holds a key secret in
+a file the agent reads". Before enrol, move the key into a file of its own inside the chroot, and
+leave the `controls` block in named.conf:
+
+```sh
+cd /var/named/run-root/etc
+cp -p named.conf named.conf.before-paneldns
+# Cut the whole key "rndc-key" { ... }; block out of named.conf into named.keys.conf,
+# and put this line where it was:  include "/etc/named.keys.conf";
+chown root:bind named.keys.conf && chmod 0640 named.keys.conf   # group named on RHEL-family
+named-checkconf -t /var/named/run-root /etc/named.conf && rndc reload
+```
+
+The include names the path named sees inside its chroot. Plesk kept the include through new and
+removed domains, DNS setting changes and `plesk repair dns` on Plesk Obsidian 18.0.82; run
+`sudo paneldns-agent --check` after a Plesk upgrade. Plesk has no owner file, so zones are sent
+without an owner; portal edits are answered `unsupported`, and `export-accounts` reads no
+account emails there.
+
 ## The ACL watcher
 
 The agent runs as the unprivileged `paneldns-agent` user and reads zone files through the POSIX

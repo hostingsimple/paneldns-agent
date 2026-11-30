@@ -180,7 +180,17 @@ linking into `/var/named/run-root` or `/var/named/chroot`) → BIND with `CHROOT
 `/usr/local/etc/namedb/named.conf` → BIND; else a `pdns.conf` with `api=yes` and a plain
 `api-key` on a loopback (or wildcard) `webserver-address` → `powerdns-api`, the key copied to
 `pdns-api-key` (0600). A hashed PowerDNS API key can't be copied, so enrol stops and says what
-to do. The Plesk chroot detection is unverified until tried on a Plesk server.
+to do.
+
+**Plesk** (measured on Plesk Obsidian 18.0.82.5, Debian 12, 2026-11-30). named runs as
+`named -t /var/named/run-root -c /etc/named.conf -u bind`; `/etc/named.conf` and `/etc/rndc.conf`
+are root's links into the chroot, so the link rule above finds `CHROOT=/var/named/run-root`.
+Without the link, enrol now takes the chroot from the running named's `-t` and reads its `-c` (or
+the `named -V` default) inside it; before, it fell through to Debian's unused
+`/etc/bind/named.conf`. Plesk writes the rndc key inline in named.conf (mode 0644, and the same
+secret in `rndc.conf`, 0644), so enrol refuses until the key is moved into a key-only include
+inside the chroot (D-22); Plesk kept such an include through domain changes, DNS setting changes
+and `plesk repair dns`.
 
 **Reading pdns.conf as PowerDNS does** (`ArgvMap::parseFile` and `mustDo` in PowerDNS's
 `arguments.cc`). A line ending in `\` continues on the next; a `#` at the start of a line or after
@@ -696,7 +706,8 @@ on the server and already trusted with every zone.
   before the call, as PanelDNS's cPanel driver does.
 - **Not in this version:** DirectAdmin (its DNS API needs a login key the agent would hold),
   ISPConfig, Plesk, Virtualmin, HestiaCP, plain BIND (no panel to write to). They answer
-  `unsupported`.
+  `unsupported`, before any other check: these panels have no owner file, so the owner check
+  would answer `not_owner` first (measured on Plesk, 2026-11-30).
 
 **Residual risk.** With `WRITEBACK=yes`, a compromised PanelDNS can change records (not SOA or NS)
 of panel-owned zones on that server within the caps. It already serves those zones live, so it

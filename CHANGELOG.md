@@ -4,6 +4,32 @@ All notable changes to this project are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+Measured on a Plesk lab server (Plesk Obsidian 18.0.82.5, Debian 12, BIND 9.18 chrooted in
+`/var/named/run-root`).
+
+### Fixed
+
+- **Portal edits on a panel the agent can't write to answer `unsupported` (D-36).** On Plesk,
+  and on any server without an owner file, the owner check ran first and answered `not_owner`
+  ("this server reports no panel owners"), and an edit of a type the portal can't change answered
+  `type_not_allowed`, so `unsupported` was never sent. The agent and the root helper now answer
+  `unsupported` before anything else is checked, without reading the zone or counting the edit
+  against the caps.
+- **A chrooted named found by its `-t`.** Enrol took the running named's `-c` as a host path, so
+  without Plesk's `/etc/named.conf` link into the chroot it chose Debian's unused
+  `/etc/bind/named.conf` (no zones). The running named's `-t` now gives `CHROOT`, and its `-c` (or
+  the `named -V` default) is read inside it.
+- **The inline-key refusal says where the key file goes in a chroot.** On Plesk the key file
+  belongs in `/var/named/run-root/etc/` and is included as `/etc/named.keys.conf`, the path named
+  sees; the message now says so, and names Debian's `bind` group as well as `named`.
+
+### Changed
+
+- `internal/engine/panel_lab_test.go` (build tag `lab`, never in CI) runs the push cycle against the
+  server's real zone source with an in-memory PanelDNS, to time a panel's changes offline.
+
 ## [0.1.13] - 2026-11-30
 
 Hardening for 1.0.0: the write-back helper's values, zone read and sandbox measured on a cPanel
