@@ -151,24 +151,52 @@ installed (`bind-utils` or `dnsutils`).
 ## Plesk servers
 
 Plesk runs named chrooted in `/var/named/run-root` (`/etc/named.conf` is a link into it) and
-writes its rndc key into named.conf itself, so enrol stops with "named.conf holds a key secret in
-a file the agent reads". Before enrol, move the key into a file of its own inside the chroot, and
-leave the `controls` block in named.conf:
+writes its rndc key into named.conf itself. That needs nothing from you: the agent never reads
+named.conf (docs/DECISIONS.md D-45, below), so enrol takes Plesk's stock named.conf as it is and
+only notes the key. Plesk's named.conf is mode 0644, so every local user of the server can read
+that key anyway; the agent's unit makes the file inaccessible to the agent all the same, and enrol
+warns about the mode. Up to 0.1.13 enrol refused such a named.conf until the key was moved into a
+file of its own; a server set up that way keeps working, and the move can stay or be undone.
+
+Plesk has no owner file, so zones are sent without an owner; portal edits are answered
+`unsupported`, and `export-accounts` reads no account emails there.
+
+## The zone list helper
+
+The agent runs as the unprivileged `paneldns-agent` user and never reads named.conf or its
+includes, which may hold keys (an rndc key, TSIG keys). Root does: `paneldns-agent-zones.service`
+runs `paneldns-agent export-zones`, which parses named.conf (and its includes, inside named's
+chroot, in the view the agent syncs) and writes the zone list the agent reads to
+`/var/lib/paneldns-agent/zonelist/zones.json`: per primary zone its name, zone file, journal and
+the options that change how `named-compilezone` reads it, plus named's directory and pid file.
+Never a key, a secret, the `controls` block or any other statement. The directory is
+`root:paneldns-agent` 0750 and the file 0640: root writes it, the agent user reads it and can't
+change it. The agent still reads the zone files themselves, through the ACLs below.
+
+`paneldns-agent-zones.path` starts the helper when a file in the directory of named.conf or of
+one of its includes changes (as named names it and, for a link such as Plesk's
+`/etc/named.conf`, where it leads), or when `/etc/paneldns-agent.conf` does;
+`paneldns-agent-zones.timer` runs it every ten minutes as well. Enrol writes the list, writes the
+watched directories to `/etc/systemd/system/paneldns-agent-zones.path.d/watch.conf` and enables
+both units. Check it:
 
 ```sh
-cd /var/named/run-root/etc
-cp -p named.conf named.conf.before-paneldns
-# Cut the whole key "rndc-key" { ... }; block out of named.conf into named.keys.conf,
-# and put this line where it was:  include "/etc/named.keys.conf";
-chown root:bind named.keys.conf && chmod 0640 named.keys.conf   # group named on RHEL-family
-named-checkconf -t /var/named/run-root /etc/named.conf && rndc reload
+systemctl status paneldns-agent-zones.path paneldns-agent-zones.timer
+journalctl -u paneldns-agent-zones.service -n 20
+sudo paneldns-agent export-zones   # by hand: writes the list and the watch list now
 ```
 
-The include names the path named sees inside its chroot. Plesk kept the include through new and
-removed domains, DNS setting changes and `plesk repair dns` on Plesk Obsidian 18.0.82; run
-`sudo paneldns-agent --check` after a Plesk upgrade. Plesk has no owner file, so zones are sent
-without an owner; portal edits are answered `unsupported`, and `export-accounts` reads no
-account emails there.
+A named.conf root can't parse stops the agent's scans with that error, as before, until it is
+fixed. When an include moves to a new directory, the service's log says its watch list is out of
+date; `sudo paneldns-agent export-zones` rewrites it (the timer keeps the list current meanwhile).
+With `--no-start`, enrol writes the list but doesn't enable the units; enable them with
+`systemctl enable --now paneldns-agent-zones.path paneldns-agent-zones.timer`.
+
+**Upgrading from 0.1.13 or earlier.** The package does it on an enrolled server: it writes the
+zone list before restarting the agent, takes away the read ACL entries older versions gave the
+agent on named.conf and its includes (it adds nothing, also on a server enrolled with `--no-acl`),
+rewrites the drop-ins, and enables the zone list helper where the agent reads one (a BIND server
+whose agent is enabled). No re-enrolment.
 
 ## The ACL watcher
 
@@ -182,10 +210,11 @@ Enrol therefore also enables `paneldns-agent-acl.path`. It watches the zone dire
 directories of named.conf, its includes and the owner file, and on any change starts
 `paneldns-agent-acl.service`, which runs `paneldns-agent fix-acls` as root. That re-grants only
 the agent's read access where it is missing (the agent's entry plus the read bit of the mask)
-on the files and directories enrol planned; it never grants anything on key files and never
-lowers a mask, so a group's write access stays. The one thing it removes is the agent's own
-entry: from key files, and the inheritable (default) entry from a zone directory that also holds
-named's configuration or keys, such as Debian's `/etc/bind`. Such directories never get a default
+on the files and directories enrol planned; it never grants anything on named.conf, its includes
+or key files, and never lowers a mask, so a group's write access stays. The one thing it removes
+is the agent's own entry: from named.conf, its includes and key files, and the inheritable
+(default) entry from a zone directory that also holds named's configuration or keys, such as
+Debian's `/etc/bind`. Such directories never get a default
 ACL, so a key file created there later is not readable by the agent; new zone files there wait
 for the watcher's next run. Its log is one line per run.
 
@@ -209,8 +238,10 @@ The agent's own unit denies loopback, link-local, multicast and the private and 
 ranges, and hides `/home`. Enrol writes what this server needs back into
 `/etc/systemd/system/paneldns-agent.service.d/`: `10-paneldns-network.conf` allows the PowerDNS
 API, the resolvers in `/etc/resolv.conf` and PanelDNS's own address when they fall in a denied
-range, and `20-paneldns-home.conf` makes home directories read-only instead of hidden when zone
-data lives there (HestiaCP). Package upgrades rewrite both (`paneldns-agent update-units`) before
+range, `20-paneldns-home.conf` makes home directories read-only instead of hidden when zone
+data lives there (HestiaCP), and `30-paneldns-named-keys.conf` makes named.conf and any include
+that holds a key inaccessible to the agent (D-45), which matters where their mode lets every local
+user read them (Plesk). Package upgrades rewrite them (`paneldns-agent update-units`) before
 restarting the agent. If the server's resolver changes later (a new DHCP lease on a LAN), the
 agent can't resolve PanelDNS and `--check` says the drop-ins are out of date; run
 `sudo paneldns-agent update-units && sudo systemctl restart paneldns-agent` (`fix-acls` run by
@@ -315,10 +346,14 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
 ## Downgrade in an emergency
 
 `apt install paneldns-agent=<version>` or `dnf downgrade paneldns-agent`. Normally a bad release
-is fixed by a newer version (spec 7.12).
+is fixed by a newer version (spec 7.12). Up to 0.1.13 the agent read named.conf itself through a
+read ACL: after downgrading to one of those versions, run `sudo paneldns-agent fix-acls` to give it
+that access again, and disable the zone list helper
+(`systemctl disable --now paneldns-agent-zones.path paneldns-agent-zones.timer`). Those versions
+also refuse a named.conf with a key in it (Plesk's stock one).
 
 ## Remove
 
-`apt remove paneldns-agent` / `dnf remove paneldns-agent` stops the service and the ACL watcher
-and removes the drop-ins enrol wrote for both; the ACLs already granted stay. The package tells PanelDNS
+`apt remove paneldns-agent` / `dnf remove paneldns-agent` stops the service, the ACL watcher and
+the zone list helper and removes the drop-ins enrol wrote for them; the ACLs already granted stay. The package tells PanelDNS
 nothing, so decommission the server in the dashboard as well.

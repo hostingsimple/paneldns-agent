@@ -9,6 +9,49 @@ All notable changes to this project are listed here. The format follows
 Measured on a Plesk lab server (Plesk Obsidian 18.0.82.5, Debian 12, BIND 9.18 chrooted in
 `/var/named/run-root`).
 
+### Security
+
+- **The agent no longer reads named.conf (D-45).** Root does: a new root helper,
+  `paneldns-agent export-zones`, parses named.conf and its includes (in named's chroot, in the
+  view the agent syncs) and writes the zone list the agent reads,
+  `/var/lib/paneldns-agent/zonelist/zones.json` (`root:paneldns-agent` 0750, the file 0640,
+  written by descriptor as the account email export is, D-42): per primary zone its name, zone
+  file, journal and reader options, plus named's directory and pid file. Never a key, a secret,
+  `controls` or any other statement. `paneldns-agent-zones.path` starts it when named.conf, an
+  include or the agent's config changes, `paneldns-agent-zones.timer` every ten minutes, and
+  enrol once. Its unit has `CAP_DAC_READ_SEARCH` only, no network and no `AF_UNIX`, and may
+  write only `zonelist/`. The agent still reads the zone files through their ACLs.
+- **No read ACL on named.conf or its includes.** Enrol and the ACL watcher no longer grant the
+  agent user anything there, and `fix-acls` removes the entry older versions granted. A zone
+  whose file, or an `$INCLUDE` of it, is named.conf or an include is refused.
+- **named's config files that hold a key are inaccessible to the agent's unit**
+  (`30-paneldns-named-keys.conf`, `InaccessiblePaths=`), so a named.conf every local user can
+  read (Plesk's, 0644) is still kept from the agent; the unit also makes the chrooted
+  `rndc.conf` inaccessible.
+
+### Changed
+
+- **A key in named.conf no longer stops enrolment.** Enrol, the ACL plan and `--check` refused a
+  `key` statement in named.conf or in an include with other configuration, because the agent read
+  those files (D-22); it no longer does, so stock Plesk enrols without editing named.conf. Enrol
+  notes the key, and the ACL plan warns when such a file is readable by every local user. A
+  named.conf root can't parse still stops enrolment before PanelDNS is contacted.
+- `--check` reports where the zones come from and whether the zone list helper's units run.
+- `paneldns-agent prepare-state` also makes `zonelist/`; `fix-acls --strip-only` only takes the
+  agent's entries away (the package's upgrade step); `read-zone` takes `--state-dir`.
+
+### Upgrading
+
+- On an enrolled server the package writes the zone list before restarting the agent, removes
+  the agent's read entries from named.conf and its includes (`fix-acls --strip-only`, which adds
+  nothing, also after `--no-acl`), rewrites the drop-ins, and enables
+  `paneldns-agent-zones.path` and `.timer` where the agent reads a zone list (a BIND server whose
+  agent is enabled). No re-enrolment. A server where 0.1.13's refusal had the key moved into a
+  file of its own keeps working either way.
+- Downgrading to 0.1.13 or earlier: run `sudo paneldns-agent fix-acls` to give the agent its
+  named.conf ACL back, and disable the zone list helper; those versions refuse a named.conf with
+  a key in it.
+
 ### Fixed
 
 - **Portal edits on a panel the agent can't write to answer `unsupported` (D-36).** On Plesk,
@@ -21,9 +64,6 @@ Measured on a Plesk lab server (Plesk Obsidian 18.0.82.5, Debian 12, BIND 9.18 c
   without Plesk's `/etc/named.conf` link into the chroot it chose Debian's unused
   `/etc/bind/named.conf` (no zones). The running named's `-t` now gives `CHROOT`, and its `-c` (or
   the `named -V` default) is read inside it.
-- **The inline-key refusal says where the key file goes in a chroot.** On Plesk the key file
-  belongs in `/var/named/run-root/etc/` and is included as `/etc/named.keys.conf`, the path named
-  sees; the message now says so, and names Debian's `bind` group as well as `named`.
 
 ### Changed
 

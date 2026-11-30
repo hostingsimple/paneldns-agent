@@ -21,7 +21,8 @@ agent must not be able to read rndc or TSIG key files at all, and those are norm
 with `include "/etc/rndc.key";`. Run as the unprivileged agent, `named-checkconf` stops with
 "permission denied" on that include, so on a correctly hardened server it would always fail.
 
-The agent therefore parses named.conf itself (`internal/namedconf`): the full statement grammar,
+(Since D-45 it is root's helper, `export-zones`, that runs this parser; the agent reads the zone
+list it writes.) The agent therefore parses named.conf itself (`internal/namedconf`): the full statement grammar,
 the three comment styles, `include` (also with glob patterns) at any level, views. The parser
 also reads `named-checkconf -p` output, which is a subset. An include that can't be read because
 of **permission denied** is skipped quietly and listed by `--check`; any other unreadable include
@@ -188,9 +189,10 @@ are root's links into the chroot, so the link rule above finds `CHROOT=/var/name
 Without the link, enrol now takes the chroot from the running named's `-t` and reads its `-c` (or
 the `named -V` default) inside it; before, it fell through to Debian's unused
 `/etc/bind/named.conf`. Plesk writes the rndc key inline in named.conf (mode 0644, and the same
-secret in `rndc.conf`, 0644), so enrol refuses until the key is moved into a key-only include
-inside the chroot (D-22); Plesk kept such an include through domain changes, DNS setting changes
-and `plesk repair dns`.
+secret in `rndc.conf`, 0644). Up to 0.1.13 enrol refused that until the key was moved into a
+key-only include inside the chroot (D-22; Plesk kept such an include through domain changes, DNS
+setting changes and `plesk repair dns`). Since D-45 the agent never reads named.conf, and Plesk's
+stock named.conf enrols as it is.
 
 **Reading pdns.conf as PowerDNS does** (`ArgvMap::parseFile` and `mustDo` in PowerDNS's
 `arguments.cc`). A line ending in `\` continues on the next; a `#` at the start of a line or after
@@ -291,6 +293,7 @@ key stays unreadable.
 
 ## D-22 Read ACLs (7.1 step 3, 7.9)
 
+(Since D-45 nothing is granted on named.conf or its includes: root reads them for the agent.)
 Enrol (as root) grants, with `setfacl`, `u:paneldns-agent:r` on named.conf, on every readable
 include except files holding only `key`/`tsig-keygen` statements, on every zone file, existing
 journal and the owner file; `u:paneldns-agent:rx` plus the default ACL `u:paneldns-agent:r` on
@@ -359,6 +362,9 @@ agent must pass through. Not covered: keys kept in named's working directory, th
 `key-directory` is set, are found only by name, as in any zone directory; a `key-store` directory
 (BIND 9.20 `dnssec-policy`) is not read. A key created in a zone-only directory inherits the entry
 until the watcher's next run strips it (named writes `K*.private` 0600, so that entry is masked).
+
+**Superseded by D-45** (2026-11-30): the agent no longer reads named.conf or its includes and
+gets no ACL on them; root writes it a zone list. The two paragraphs below are the 0.1.13 rule.
 
 **Inline keys are refused** (owner decision, 2026-11-20; it replaced a warning). A `key` (or
 `tsig-keygen`) statement, at top level or directly inside a `view`, in the main named.conf or in
@@ -1523,3 +1529,138 @@ through its narrowed unit, reading the zone with `read-zone`.
 compromised agent can make a conflict look absent. That check protects panel edits from being
 overwritten by PanelDNS, not the server from the agent, and the agent already decides what it
 spools (D-36, the first review's I-4).
+
+## D-45 Root reads named.conf; the agent reads a zone list (D-02, D-14, D-18, D-22, D-30, D-42)
+
+**Question** (owner, 2026-11-30). Stock Plesk writes its rndc key inline in named.conf (D-18),
+and D-22 refused that at enrolment because the agent user read named.conf through an ACL, so the
+admin had to move the key into a file of its own before enrolling. Instead of refusing (or
+warning), have root read named.conf and give the agent only what it needs, on every panel.
+
+**Decision.** The agent never reads named.conf or its includes. Root does, and writes a zone
+list the agent reads instead (`internal/zonelist`):
+
+- **What the list holds.** What the BIND source used from named.conf and nothing else: the view
+  read (`VIEW`, else the D-08 rule) and the views there are; named's directory and pid file; per
+  primary zone of that view (file order) its name, zone file, journal, `check-names`, integrity
+  mode, `masterfile-format` and the config file declaring it; the number of other zones skipped
+  and the zones only in other views; the config files read, the include patterns, and any include
+  root couldn't read (path and error, for D-14). Paths are host paths, the chroot applied (D-05).
+  The type has no field that could hold a key, a secret, `controls` or any other statement. The
+  config values it was made for (`ZONES_FILE`, `CHROOT`, `VIEW`) are in it too. A named.conf
+  root can't read or parse gives a list with `error` set and no zones; more than 1,000,000 zones
+  or 64 MB of list is such an error, never a cut list. The same named.conf always gives the same
+  bytes.
+- **Where.** `/var/lib/paneldns-agent/zonelist/zones.json`, as the account email export (D-41,
+  D-42): the directory `root:paneldns-agent` 0750, made by the package (`prepare-state` and an
+  nfpm directory entry), the file 0640. The helper opens the state directory and `zonelist/`
+  without following a link, requires `zonelist/` to be root's and writable by nobody else,
+  compares the current file (a regular file root owns, one link, the expected mode and group) and
+  writes only when the bytes differ: a new file (`O_EXCL`, exact mode, no inherited ACL), its
+  group set on its descriptor, renamed into place. A link at either name is replaced, never
+  followed.
+- **Who writes it.** `paneldns-agent export-zones` (root; refused otherwise) reads named.conf with
+  the reader enrol's ACL plan uses (regular files only, without blocking, 32 MB a file, 1,000
+  files and 64 MB through includes). `paneldns-agent-zones.service` runs it with `--settle 2s
+  --no-units`: it waits, writes, and passes again while the list keeps changing (at most five
+  passes), since events that arrive while a oneshot runs merge into that run. Its sandbox:
+  `CAP_DAC_READ_SEARCH` only (named.conf is often 0640 `root:named`), `Group=paneldns-agent` (no
+  `CAP_CHOWN`), `ProtectSystem=strict` with only `-/var/lib/paneldns-agent/zonelist` writable,
+  `ProtectHome=yes` (`read-only` by drop-in where a config file is under `/home`), no network,
+  `RestrictAddressFamilies=AF_INET` then `none` (D-38: no `AF_UNIX`, so no systemd), and the
+  usual kernel and system call filters. Not `StateDirectory=` (D-42). With another
+  `ZONE_SOURCE` it removes the list.
+- **When.** `paneldns-agent-zones.path` watches `/etc/paneldns-agent.conf` and, from a drop-in,
+  the directories of named.conf and of every include (also where a link among them leads, and the
+  directory of each include pattern); `paneldns-agent-zones.timer` runs the helper every ten
+  minutes as a safety net; enrol runs it once, as root, before the self-check. The drop-in is
+  written by enrol, `update-units` and `export-zones` run by hand; the service itself, with
+  `--no-units`, only logs that it is out of date. Enrol enables both units on a BIND server
+  (`--no-start` prints the command instead).
+- **The agent** (`run`, `--check`, `read-zone`) takes its BIND zones from the list
+  (`source.BIND.ZoneList`). It reads at most 64 MB, a regular file only, refuses unknown fields,
+  another format, data after the list, relative paths and option values `named-compilezone`
+  doesn't take (they become its arguments), and a list made for other `ZONES_FILE`, `CHROOT` or
+  `VIEW` values (until the helper ran after the config changed). A missing list, or one with
+  `error`, fails the listing, so D-14 (a) holds: no inventory and no deletions from it. Zone files
+  are still read by the agent itself, through the D-22 ACLs, exactly as before; their
+  fingerprints, `$INCLUDE` checks and `named-compilezone` runs are unchanged.
+- **ACLs.** The plan no longer grants anything on named.conf or its includes; they are all in
+  `Skipped`, so `fix-acls` strips the agent's entry from them (with `setfacl -n -x`). The ACL
+  watcher still watches their directories, so a zone file written before the zone is declared is
+  planned after named.conf changes, but no longer has them in `ReadWritePaths=`. A zone whose file
+  is named.conf or an include, or that `$INCLUDE`s one, is refused rather than made readable: the
+  agent must never need a file of named's configuration.
+- **The inline-key refusal is gone** (enrol, the ACL plan, `--check`). Enrol parses named.conf
+  as root before contacting PanelDNS (an unparsable one still stops it) and prints one line naming
+  the key statements, which no longer matter to the agent.
+- **Keys the mode gives everyone.** No ACL takes away what the "other" bits give, and Plesk's
+  named.conf is 0644, so the agent user can read the key outside its unit as any local user can
+  (measured; so can `rndc.conf`, also 0644). The agent's unit gets a drop-in,
+  `30-paneldns-named-keys.conf`, with `InaccessiblePaths=` for named's config files that hold a
+  key (`ACLPlan.Inaccessible`): the file's directory when it is inside the chroot and holds
+  nothing the agent reads (no planned file, zone or traversed directory in or below it, not
+  named's directory), else the file. *Measured on Plesk*: a mount on the file itself lasted only
+  until Plesk's next DNS change. Creating a domain rewrote named.conf (the same inode number
+  afterwards), and the running service's mount was gone within 3 seconds: its probe read the
+  file. So a file-level mount protects a running agent only until the panel replaces the file; a
+  mount on the directory (`/var/named/run-root/etc`) doesn't depend on the files in it. Outside a
+  chroot the directory is `/etc` or the like, which holds what every process needs, so only the
+  file is hidden there. The ACL plan warns about such a file, saying to make it 0640 with named's
+  group (`chmod o-r` alone would stop named re-reading it on a reload where the file is
+  `root:root`). The unit also makes the chrooted `rndc.conf` paths inaccessible (`/etc/rndc.conf`
+  is Plesk's link to one).
+- **Upgrade** (no re-enrolment). On an enrolled server postinstall runs, before restarting the
+  agent: `export-zones --if-enrolled --no-units` (the list), `fix-acls --strip-only --no-units`
+  (only takes the agent's entries away, so it adds nothing on a server enrolled with `--no-acl`),
+  and `update-units` (the zone helper's watch list and the key drop-in); then, where the agent is
+  enabled and a zone list was written (a BIND source), it enables and starts
+  `paneldns-agent-zones.path` and `.timer`. Removal disables them and deletes their drop-ins and
+  the key drop-in. **Downgrade** to 0.1.13 or earlier needs `fix-acls` by hand (those versions
+  read named.conf themselves), and they refuse a named.conf with a key.
+
+**Alternatives.** Letting the ACL watcher write the list: it already runs as root on named.conf
+changes, but it needs `CAP_FOWNER` and `CAP_FSETID` and writes named's files, and it isn't
+enabled with `--no-acl`; the list needs neither. A list under root's `/var/lib` (a
+`StateDirectory=` of the helper's own) would avoid the agent-owned parent altogether, but the
+accounts export already has the checked pattern, the agent's unit already mounts its sibling
+read-only, and purge already removes the state directory. Passing the agent a filtered
+named.conf would keep the agent parsing a file root rewrote, with every statement but keys; the
+list is smaller and has nothing to filter.
+
+**Tests.** `internal/zonelist`: the list from Plesk's real named.conf (inline key, `controls`), a
+cPanel-style one with a key-only include, a key inside a view, `named-checkconf -p` output and a
+DirectAdmin-style include with a key and zones holds no secret, key name, algorithm or `controls`
+and no field but its own; views (default rule and `VIEW`), zones only in other views, chroot
+paths, journals, formats, includes, patterns and an unreadable include survive the round trip;
+errors give no zones; the same input gives the same bytes; `Parse` refusals; the zone cap. Linux:
+modes under `UMask=0077`, an unchanged list not rewritten (same inode), a `zonelist/` the agent
+user owns, writable by others, a file or a link, or a link as the state directory, refused and the
+link's target untouched; links at the file and temporary names replaced; the directory swapped
+for a link after the check or after it was made; `Remove` likewise; a FIFO at the list refused by
+the agent's read. `internal/source`: the agent lists from the list with named.conf and the key
+unreadable, reads the zone, and refuses a list made for another config, an error list and a
+missing one. `internal/enrol`: no config file among the grants, all of them stripped, keys
+accepted everywhere and listed, config files used as zone data refused, enrol going on to
+PanelDNS with an inline key but not with an unparsable named.conf, `--strip-only` removing without
+granting, the inaccessible paths per layout. `cmd`: `export-zones` from Plesk's tree (no secret in
+the list, unchanged not rewritten, a new zone listed, an unparsable named.conf, another source,
+non-root), `--no-units`, a foreign `zonelist/`, the units, `.goreleaser.yaml` and the maintainer
+scripts agreeing, and `update-units` writing both drop-ins. CI: `test-service.sh` (EL8, EL9)
+starts the helper without a named.conf (its own error, not a sandbox failure) and with one holding
+an inline key (the list's owner and modes, no key material, the agent user reads it but not
+named.conf, can't write it or create files beside it); the path unit adds and drops a zone; an
+upgrade of an enrolled server writes the list, removes the agent's ACL on named.conf, enables the
+units and writes the key drop-in; the agent's sandbox can't read a 0644 named.conf through that
+drop-in; and the helper's sandbox probe shows `CapBnd 0000000000000004`, only `zonelist/`
+writable, named.conf readable and no `AF_UNIX`. The integration workflow's ACL-only test reads the
+zones from the list as the agent user with named.conf and the rndc key unreadable, and a step runs
+the helper's units against a named.conf.
+
+**Residual risk.** On a server whose named.conf (or an include) holding a key is readable by
+everyone and lives outside a chroot, the agent's unit hides only the file, until the panel
+replaces it; outside its unit the agent user reads it like any local user. That is the panel's
+mode, which enrol and `fix-acls` report. The list lags named.conf by the settle time (about four
+seconds measured on Plesk), or up to ten minutes for a change the path unit doesn't watch (an
+include moved to a new directory): a new zone is synced late, and a removed one keeps its last
+content at PanelDNS meanwhile, never counted as deleted early.

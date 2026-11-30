@@ -27,11 +27,14 @@ vulnerability:
   There is no option to turn verification off.
 - It opens no listening socket.
 - It reads zone data and the panel's owner file only. It never writes zone files, named
-  configuration or panel data, and never reads rndc or TSIG key files.
+  configuration or panel data, and never reads named.conf, its includes, or rndc or TSIG key
+  files: root reads named.conf and gives it a zone list holding no key material (D-45).
 - It talks to the PowerDNS API only at a loopback address literal, after checking that root or
   the PowerDNS user owns the socket there.
 - Its root helpers never parse zone data: the write-back helper has the agent user read the zone,
   inside the agent service's sandbox, and passes `whmapi1` only checked, percent-encoded values.
+  The zone list helper parses named.conf and writes only zone names, file paths and reader
+  options for the agent, never a key, a secret or any other statement.
 - It never downloads or runs code; updates come only through the OS package manager.
 - Its private key is generated on the server, stored with mode 0600, and never sent anywhere.
   PanelDNS stores only the public key.
