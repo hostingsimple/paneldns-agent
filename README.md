@@ -116,8 +116,10 @@ including the canonical zone text and content hash, in [`docs/PROTOCOL.md`](docs
 - The optional root helpers are as narrow: `export-accounts` (`ACCOUNT_EMAILS=yes`) has
   `CAP_DAC_READ_SEARCH` only and no network; `export-owners` (CyberPanel) has
   `CAP_DAC_READ_SEARCH` only, no network and `/root` read-only, and runs one read-only query with
-  the `mysql` client and root's own option file, never handling a password (D-47); `apply-writebacks` (cPanel, `WRITEBACK=yes`) runs
-  `whmapi1` with every value percent-encoded, on a read-only system but for the agent's spool,
+  the `mysql` client and root's own option file, never handling a password (D-47);
+  `apply-writebacks` (cPanel and CyberPanel, `WRITEBACK=yes`) runs `whmapi1` with every value
+  percent-encoded, or CyberPanel's own CLI with every value one `--key=value` argument and each
+  change read back before it is reported (D-47), on a read-only system but for the agent's spool,
   with `CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH` only, and has the zone it checks read by the
   agent user in the agent's own sandbox, never as root
   ([`docs/DECISIONS.md`](docs/DECISIONS.md) D-36, D-42, D-44). Root never follows a link in the
@@ -133,6 +135,13 @@ file (never its API): cPanel `/etc/userdomains` (or `/etc/userdatadomains`), Dir
 owners from its database with root's own MySQL access and writes them as one,
 `/var/lib/paneldns-agent/owners/domainowners` (docs/DECISIONS.md D-47). Other panels send no
 owner in this version.
+
+## Portal edits
+
+With `WRITEBACK=yes` (off by default; PanelDNS can't turn it on) a client's edit in the PanelDNS
+portal is made in the panel, on cPanel (WHM API 1) and CyberPanel (its own CLI), by a root helper
+started by `paneldns-agent-writeback.path`, after the agent and the helper have both checked it.
+Other panels, and PowerDNS without a panel, answer "unsupported" (docs/DECISIONS.md D-36, D-47).
 
 ## Configuration
 
