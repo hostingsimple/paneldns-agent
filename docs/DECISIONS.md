@@ -1218,6 +1218,15 @@ replaces D-41's view that the write-back spool needed nothing more.
 - **The package** makes `accounts/` with `paneldns-agent prepare-state` (root, from
   postinstall) instead of `install -d`, which follows a link: a link or a file at the name is
   removed, the directory made, and its owner and mode set on its descriptor.
+- **The accounts helper** (`export-accounts`, D-37) opens the state directory and `accounts/`
+  the same way (second review, 2026-11-30: it still checked `accounts/` by name and then created,
+  renamed, removed and chmodded by path, so the agent user, renaming `accounts/` and a link to
+  another directory into each other, could steer those to a root-owned directory when the helper
+  ran by hand). `accounts/` must be a directory root owns that nobody else can write, checked on
+  its descriptor; the export is created there (`O_EXCL`), given its mode and group on its own
+  descriptor and renamed into place, and with `ACCOUNT_EMAILS=no` removed, all relative to that
+  descriptor. A missing `accounts/` (a run by hand on a tarball install) is made, and gets its
+  group and mode only while it is still the directory root just made.
 - **The accounts helper's unit no longer has `StateDirectory=paneldns-agent/accounts`** (D-41).
   Measured in CI with a link at `accounts/`: systemd 239 (EL8) set the link target's mode to
   0750, and systemd 252 (EL9) gave it the group `paneldns-agent`, before the helper started.

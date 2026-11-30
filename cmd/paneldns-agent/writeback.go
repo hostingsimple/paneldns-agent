@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -27,8 +26,7 @@ import (
 
 // Seams for tests.
 var (
-	panelName   = host.Panel
-	fileUIDFunc = fileUID
+	panelName = host.Panel
 	// runWHMAPI1 runs whmapi1 by its checked absolute path, with a fixed
 	// PATH and no inherited environment, and no shell (D-31, D-36).
 	runWHMAPI1 = func(ctx context.Context, argv []string) ([]byte, error) {
@@ -203,9 +201,11 @@ func cmdExportAccounts(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "paneldns-agent export-accounts:", err)
 		return 1
 	}
-	dir, out := accounts.DirPath(*stateDir), accounts.Path(*stateDir)
+	// D-42: the agent user owns the state directory, so the export's
+	// directory is opened and checked by descriptor and nothing in it is
+	// used by path (accounts.Export, accounts.RemoveExport).
 	if !cfg.AccountEmails {
-		if err := os.Remove(out); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := accounts.RemoveExport(*stateDir, rootUID); err != nil {
 			fmt.Fprintln(stderr, "paneldns-agent export-accounts:", err)
 			return 1
 		}
@@ -231,11 +231,7 @@ func cmdExportAccounts(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "paneldns-agent export-accounts:", err)
 		return 1
 	}
-	if err := accounts.PrepareDir(dir, gid, fileUIDFunc); err != nil {
-		fmt.Fprintln(stderr, "paneldns-agent export-accounts:", err)
-		return 1
-	}
-	if err := accounts.Write(out, m, gid); err != nil {
+	if err := accounts.Export(*stateDir, m, gid, rootUID); err != nil {
 		fmt.Fprintln(stderr, "paneldns-agent export-accounts:", err)
 		return 1
 	}

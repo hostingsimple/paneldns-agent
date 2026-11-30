@@ -21,9 +21,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
 	"strings"
+
+	"github.com/hostingsimple/paneldns-agent/internal/safefs"
 )
 
 // Where the export lives (D-41). Dir is in the state directory, root:paneldns-agent
@@ -192,59 +193,95 @@ func Load(path string) (map[string]string, error) {
 	return m, nil
 }
 
-// PrepareDir makes sure dir is the export's directory as the package makes it
-// before the helper writes in it: created when missing (a run by hand on a
-// tarball install), then a real directory, not a link, owned by root and
-// writable by nobody else. The agent user owns the state directory around
-// it, so anything else at that name is the agent's and is never written to.
-// owner reports a file's owner uid; gid, when not -1, is given the new
-// directory.
-func PrepareDir(dir string, gid int, owner func(fs.FileInfo) int) error {
-	if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
-		if err := os.Mkdir(dir, DirMode); err != nil {
-			return err
+// testHook runs at the named points of Export and RemoveExport (tests change
+// the state directory there, as the agent user could at any moment).
+var testHook = func(string) {}
+
+// openDir opens the export's directory in stateDir for the root helper
+// (D-42). The agent user owns the state directory and can rename, replace
+// and link entries in it at any time, so nothing is used by path there: the
+// state directory is opened without following a link, accounts/ is opened
+// relative to it without following one either, and its type, owner and mode
+// are checked on the descriptor. Every later operation is relative to that
+// descriptor, so what was checked is what is written. With create, a
+// missing accounts/ is made (a run by hand on a tarball install), and given
+// gid (when not -1) and DirMode on its own descriptor, only while it is
+// still the directory root just made. rootUID is root's uid (a seam for
+// tests, which can't own files as root).
+func openDir(stateDir string, gid, rootUID int, create bool) (*safefs.Dir, error) {
+	st, err := safefs.OpenDir(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	defer st.Close()
+	d, err := st.OpenDir(Dir)
+	if errors.Is(err, fs.ErrNotExist) && create {
+		if err := st.Mkdir(Dir, DirMode); err != nil && !errors.Is(err, fs.ErrExist) {
+			return nil, err
 		}
-		if gid >= 0 {
-			if err := os.Lchown(dir, -1, gid); err != nil {
-				return err
+		testHook("made")
+		if d, err = st.OpenDir(Dir); err == nil {
+			if fi, ierr := d.Info(); ierr == nil && fi.IsDir() && fi.UID == rootUID {
+				if gid >= 0 {
+					err = d.Chown(-1, gid)
+				}
+				if err == nil {
+					err = d.Chmod(DirMode) // the unit's UMask=0077
+				}
+				if err != nil {
+					d.Close()
+					return nil, err
+				}
 			}
 		}
-		if err := os.Chmod(dir, DirMode); err != nil { // the unit's UMask=0077
-			return err
-		}
 	}
-	fi, err := os.Lstat(dir)
 	if err != nil {
-		return err
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w (not a directory, or a symbolic link: never followed)", err)
 	}
-	if !fi.IsDir() {
-		return fmt.Errorf("%s is not a directory", dir)
+	fi, err := d.Info()
+	switch {
+	case err != nil:
+	case !fi.IsDir():
+		err = fmt.Errorf("%s is not a directory", d.Name())
+	case fi.UID != rootUID:
+		err = fmt.Errorf("%s is not owned by root (the package makes it root:paneldns-agent %#o; reinstall the package)", d.Name(), DirMode)
+	case fi.Mode.Perm()&0o022 != 0:
+		err = fmt.Errorf("%s is writable by its group or others (the package makes it %#o)", d.Name(), DirMode)
 	}
-	if owner(fi) != 0 {
-		return fmt.Errorf("%s is not owned by root (the package makes it root:paneldns-agent %#o; reinstall the package)", dir, DirMode)
+	if err != nil {
+		d.Close()
+		return nil, err
 	}
-	// Windows (development builds) has no Unix modes to check.
-	if runtime.GOOS != "windows" && fi.Mode().Perm()&0o022 != 0 {
-		return fmt.Errorf("%s is writable by its group or others (the package makes it %#o)", dir, DirMode)
-	}
-	return nil
+	return d, nil
 }
 
-// Write stores m at path atomically, mode FileMode. gid, when not -1, is the
-// file's group: the helper's unit runs with Group=paneldns-agent, so the file
-// already has it and the change needs no CAP_CHOWN (an owner may give its
-// file to a group it is in); run by hand as root, it sets the group.
-func Write(path string, m map[string]string, gid int) error {
+// Export stores m as File in stateDir's accounts/ directory (D-41), which
+// must be a real directory owned by root and writable by nobody else,
+// atomically and by descriptor (D-42): a new file (O_EXCL, never through a
+// link), its mode and group set on its own descriptor, then renamed into
+// place, all relative to the checked directory. gid, when not -1, is the
+// file's group: the helper's unit runs with Group=paneldns-agent, so the
+// file already has it and the change needs no CAP_CHOWN (an owner may give
+// its file to a group it is in); run by hand as root, it sets the group.
+func Export(stateDir string, m map[string]string, gid, rootUID int) error {
 	b, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	d, err := openDir(stateDir, gid, rootUID, true)
+	if err != nil {
 		return err
 	}
-	// O_EXCL: never through a link or a file left at the temporary name.
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, FileMode)
+	defer d.Close()
+	testHook("checked")
+	tmp := File + ".tmp"
+	if err := d.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	f, err := d.Create(tmp, FileMode)
 	if err != nil {
 		return err
 	}
@@ -261,8 +298,31 @@ func Write(path string, m map[string]string, gid int) error {
 		err = cerr
 	}
 	if err != nil {
-		os.Remove(tmp)
+		d.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	return d.Rename(tmp, File)
+}
+
+// RemoveExport removes the export (ACCOUNT_EMAILS off), by descriptor as
+// Export writes it. A missing accounts/ is nothing to remove; one that is
+// not root's directory is refused and nothing in it, or behind it, is
+// touched.
+func RemoveExport(stateDir string, rootUID int) error {
+	d, err := openDir(stateDir, -1, rootUID, false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	testHook("checked")
+	if err := d.Remove(File + ".tmp"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := d.Remove(File); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
 }

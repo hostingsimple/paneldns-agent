@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -29,12 +28,20 @@ func rootSeams(t *testing.T, panel string) {
 	lookupAgentIDs = func() (int, int, error) { return -1, -1, nil }
 }
 
-// rootDirs makes every file look root's to export-accounts (fileUIDFunc).
-func rootDirs(t *testing.T) {
+// rootDirs makes export-accounts take the test user's files for root's
+// (rootUID), or, with foreign, for another user's. The export is written by
+// descriptor (D-42), which only Linux has.
+func rootDirs(t *testing.T, foreign bool) {
 	t.Helper()
-	old := fileUIDFunc
-	fileUIDFunc = func(fs.FileInfo) int { return 0 }
-	t.Cleanup(func() { fileUIDFunc = old })
+	if runtime.GOOS != "linux" {
+		t.Skip("export-accounts runs on Linux only")
+	}
+	old := rootUID
+	rootUID = os.Getuid()
+	if foreign {
+		rootUID++
+	}
+	t.Cleanup(func() { rootUID = old })
 }
 
 // TestExportAccounts: only with ACCOUNT_EMAILS=yes, only the address, to
@@ -42,7 +49,7 @@ func rootDirs(t *testing.T) {
 // the export (D-37).
 func TestExportAccounts(t *testing.T) {
 	rootSeams(t, host.PanelCPanel)
-	rootDirs(t)
+	rootDirs(t, false)
 	dir := t.TempDir()
 	users := t.TempDir()
 	old := accounts.CPanelUsersDir
@@ -82,9 +89,7 @@ func TestExportAccounts(t *testing.T) {
 // owns the state directory around it) is never written to (D-41).
 func TestExportAccountsRefusesForeignDir(t *testing.T) {
 	rootSeams(t, host.PanelNone)
-	old := fileUIDFunc
-	fileUIDFunc = func(fs.FileInfo) int { return 1000 }
-	t.Cleanup(func() { fileUIDFunc = old })
+	rootDirs(t, true)
 	dir := t.TempDir()
 	os.Mkdir(accounts.DirPath(dir), 0o750)
 	conf := filepath.Join(dir, "paneldns-agent.conf")
