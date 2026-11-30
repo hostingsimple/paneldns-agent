@@ -65,6 +65,15 @@ archives:
       - src: packaging/systemd/paneldns-agent-accounts.timer
         dst: paneldns-agent-accounts.timer
         info: { mtime: "{{ .CommitDate }}" }
+      - src: packaging/systemd/paneldns-agent-zones.path
+        dst: paneldns-agent-zones.path
+        info: { mtime: "{{ .CommitDate }}" }
+      - src: packaging/systemd/paneldns-agent-zones.service
+        dst: paneldns-agent-zones.service
+        info: { mtime: "{{ .CommitDate }}" }
+      - src: packaging/systemd/paneldns-agent-zones.timer
+        dst: paneldns-agent-zones.timer
+        info: { mtime: "{{ .CommitDate }}" }
       - src: packaging/paneldns-agent.conf
         dst: paneldns-agent.conf
         info: { mtime: "{{ .CommitDate }}" }
@@ -119,6 +128,18 @@ nfpms:
       - src: packaging/systemd/paneldns-agent-accounts.timer
         dst: /usr/lib/systemd/system/paneldns-agent-accounts.timer
         file_info: { mode: 0644 }
+      # The zone list helper (DECISIONS D-45): root reads named.conf, the agent
+      # reads the list. Enrol enables it on a BIND server; an upgrade of an
+      # enrolled BIND server enables it too (postinstall).
+      - src: packaging/systemd/paneldns-agent-zones.path
+        dst: /usr/lib/systemd/system/paneldns-agent-zones.path
+        file_info: { mode: 0644 }
+      - src: packaging/systemd/paneldns-agent-zones.service
+        dst: /usr/lib/systemd/system/paneldns-agent-zones.service
+        file_info: { mode: 0644 }
+      - src: packaging/systemd/paneldns-agent-zones.timer
+        dst: /usr/lib/systemd/system/paneldns-agent-zones.timer
+        file_info: { mode: 0644 }
       # A config file: upgrades keep local edits (dpkg conffile, rpm noreplace).
       - src: packaging/paneldns-agent.conf
         dst: /etc/paneldns-agent.conf
@@ -129,6 +150,10 @@ nfpms:
         file_info: { mode: 0700, owner: paneldns-agent, group: paneldns-agent }
       # The accounts helper's export (DECISIONS D-41): root writes it, the agent user reads it.
       - dst: /var/lib/paneldns-agent/accounts
+        type: dir
+        file_info: { mode: 0750, owner: root, group: paneldns-agent }
+      # The zone list (DECISIONS D-45): root writes it from named.conf, the agent user reads it.
+      - dst: /var/lib/paneldns-agent/zonelist
         type: dir
         file_info: { mode: 0750, owner: root, group: paneldns-agent }
       - src: LICENSE

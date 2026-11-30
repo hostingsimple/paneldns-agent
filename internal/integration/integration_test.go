@@ -319,12 +319,18 @@ func TestPowerDNS(t *testing.T) {
 // TestACLAccess runs as the paneldns-agent user after the workflow has set
 // the ACLs that enrol would set (tools/aclplan). The agent reads every
 // zone but not the rndc key.
+// TestACLAccess runs as the agent user against a named.conf only root can
+// read (CI's "zone access through ACLs only" step): the agent lists the
+// zones from the zone list root wrote (paneldns-agent export-zones, D-45)
+// and reads every zone file through its ACLs, while named.conf and the
+// rndc key stay unreadable to it, and the list holds no key material.
 func TestACLAccess(t *testing.T) {
 	conf := os.Getenv("PANELDNS_ACL_TEST_CONF")
-	if conf == "" {
-		t.Skip("PANELDNS_ACL_TEST_CONF not set")
+	list := os.Getenv("PANELDNS_ACL_TEST_LIST")
+	if conf == "" || list == "" {
+		t.Skip("PANELDNS_ACL_TEST_CONF or PANELDNS_ACL_TEST_LIST not set")
 	}
-	src := &source.BIND{ConfFile: conf}
+	src := &source.BIND{ConfFile: conf, ZoneList: list}
 	l, err := src.List(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -341,14 +347,18 @@ func TestACLAccess(t *testing.T) {
 		}
 	}
 	key := filepath.Join(filepath.Dir(conf), "rndc.key")
-	if _, err := os.ReadFile(key); !errors.Is(err, fs.ErrPermission) {
-		t.Fatalf("the agent user can read %s (err=%v)", key, err)
+	for _, f := range []string{conf, key} {
+		if _, err := os.ReadFile(f); !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("the agent user can read %s (err=%v)", f, err)
+		}
 	}
-	found := false
-	for _, u := range l.Unreadable {
-		found = found || u == key
+	b, err := os.ReadFile(list)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !found {
-		t.Fatalf("unreadable rndc.key not reported: %v", l.Unreadable)
+	for _, never := range []string{"secret", "rndc-key", "dGVzdCBvbmx5IG5vdCBhIHJlYWwga2V5IGF0IGFsbA=="} {
+		if bytes.Contains(b, []byte(never)) {
+			t.Fatalf("the zone list holds %q", never)
+		}
 	}
 }

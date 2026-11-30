@@ -100,6 +100,12 @@ type FixOptions struct {
 	Stat func(string) (fs.FileInfo, error) // nil: statFunc
 	Read ACLReader                         // nil: ReadACL (xattrs; Linux only)
 	Run  func(argv []string) error         // nil: setfacl via exec, on the opened descriptors
+	// StripOnly only takes the agent's own entries away (Strip, and the
+	// default entry on NoDefault and key directories) and grants nothing:
+	// the package's upgrade step, which removes the read access older
+	// versions gave the agent on named.conf and its includes (D-45) also on
+	// a server enrolled with --no-acl.
+	StripOnly bool
 
 	// open opens each planned path before it is read or changed. nil: as it
 	// is for FixCommands (a dry run), and without following any symbolic
@@ -235,10 +241,10 @@ func fixCommands(p *ACLPlan, o FixOptions) (map[string][][]string, map[string]*t
 			if access != nil && hasUser(access, o.UID) {
 				c = append(c, []string{"setfacl", "-n", "-x", agent, hp})
 			}
-		} else if spec := accessFix(fi.Mode(), access, o.UID, w.need); spec != "" {
+		} else if spec := accessFix(fi.Mode(), access, o.UID, w.need); spec != "" && !o.StripOnly {
 			c = append(c, []string{"setfacl", "-m", spec, hp})
 		}
-		if w.def && fi.IsDir() {
+		if w.def && fi.IsDir() && !o.StripOnly {
 			if spec := defaultFix(def, o.UID); spec != "" {
 				c = append(c, []string{"setfacl", "-d", "-m", spec, hp})
 			}

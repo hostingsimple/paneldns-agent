@@ -35,7 +35,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "warning:", w)
 	}
 	for _, s := range plan.Skipped {
-		fmt.Fprintln(os.Stderr, "skipped (key material):", s)
+		fmt.Fprintln(os.Stderr, "not readable by the agent (named.conf or an include; root writes the zone list):", s)
 	}
 	for _, c := range plan.Commands() {
 		q := make([]string, len(c))

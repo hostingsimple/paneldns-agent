@@ -50,10 +50,12 @@ StateDirectoryMode=0700
 # Measured (D-42): the helper writes the spool (the agent's state
 # directory) and this unit's StateDirectory=; whmapi1 itself writes nothing
 # it needs (only cPanel's API call counter, which it skips when it can't).
-# accounts/ is the accounts helper's (D-41), not this one's.
+# accounts/ is the accounts helper's (D-41) and zonelist/ the zone list
+# helper's (D-45), not this one's.
 ProtectSystem=strict
 ReadWritePaths=/var/lib/paneldns-agent
 ReadOnlyPaths=-/var/lib/paneldns-agent/accounts
+ReadOnlyPaths=-/var/lib/paneldns-agent/zonelist
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectHome=yes

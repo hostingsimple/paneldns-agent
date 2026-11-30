@@ -23,6 +23,7 @@ import (
 	"github.com/hostingsimple/paneldns-agent/internal/safefs"
 	"github.com/hostingsimple/paneldns-agent/internal/syspath"
 	"github.com/hostingsimple/paneldns-agent/internal/zonefile"
+	"github.com/hostingsimple/paneldns-agent/internal/zonelist"
 )
 
 // MaxCompiledSize caps named-compilezone output for one zone.
@@ -36,6 +37,11 @@ type BIND struct {
 	ConfFile string // ZONES_FILE, host path
 	Chroot   string // CHROOT
 	View     string // VIEW
+	// ZoneList is the zone list the root helper writes from named.conf
+	// (zonelist.Path; docs/DECISIONS.md D-45). The agent sets it, and then
+	// never reads named.conf: List takes the zones from the list. Empty
+	// parses ConfFile directly (tests and tools run with access to it).
+	ZoneList string
 
 	// Compilezone is the named-compilezone path; "" looks it up. Set
 	// NoCompilezone to use the built-in parser only.
@@ -119,20 +125,56 @@ func (b *BIND) stat(p string) (fs.FileInfo, error) {
 	return os.Stat(p)
 }
 
+// namedConf returns named's configuration: from the zone list when ZoneList is
+// set (D-45), else parsed from ConfFile.
+func (b *BIND) namedConf() (*namedconf.Conf, error) {
+	if b.ZoneList == "" {
+		l := &namedconf.Loader{ReadFile: b.readFile, Glob: b.Glob, Chroot: b.Chroot}
+		if l.Glob == nil {
+			l.Glob = filepath.Glob
+		}
+		conf, err := namedconf.Read(l, b.ConfFile, b.View)
+		if err != nil {
+			return nil, fmt.Errorf("reading %s: %w", b.ConfFile, err)
+		}
+		return conf, nil
+	}
+	var lst *zonelist.List
+	var err error
+	if b.ReadFile != nil {
+		var data []byte
+		if data, err = b.ReadFile(b.ZoneList); err == nil {
+			lst, err = zonelist.Parse(data)
+		} else if errors.Is(err, fs.ErrNotExist) {
+			_, err = zonelist.Load(b.ZoneList) // the same message
+		}
+	} else {
+		lst, err = zonelist.Load(b.ZoneList)
+	}
+	if err != nil {
+		return nil, err
+	}
+	// A list made for another ZONES_FILE, CHROOT or VIEW (the config was
+	// changed since): wait for the helper, which the config's change starts.
+	if lst.ZonesFile != b.ConfFile || lst.Chroot != b.Chroot || lst.View != b.View {
+		return nil, fmt.Errorf("the zone list %s was made for ZONES_FILE=%s CHROOT=%s VIEW=%s, not this config's ZONES_FILE=%s CHROOT=%s VIEW=%s; as root run: paneldns-agent export-zones",
+			b.ZoneList, lst.ZonesFile, lst.Chroot, lst.View, b.ConfFile, b.Chroot, b.View)
+	}
+	if lst.Error != "" {
+		return nil, fmt.Errorf("the root helper could not read named's configuration: %s", lst.Error)
+	}
+	return lst.Conf(), nil
+}
+
 // List implements Source.
 func (b *BIND) List(ctx context.Context) (*Listing, error) {
-	l := &namedconf.Loader{ReadFile: b.readFile, Glob: b.Glob, Chroot: b.Chroot}
-	if l.Glob == nil {
-		l.Glob = filepath.Glob
-	}
-	conf, err := namedconf.Read(l, b.ConfFile, b.View)
+	conf, err := b.namedConf()
 	if err != nil {
-		return nil, fmt.Errorf("reading %s: %w", b.ConfFile, err)
+		return nil, err
 	}
 	out := &Listing{
 		Backend: "bind", View: conf.View, Directory: conf.Directory,
 		Skipped: conf.Skipped, Other: conf.OtherViews,
-		InlineKey: namedconf.InlineKeyError(conf.InlineKeys, b.Chroot),
 	}
 	for _, inc := range conf.Includes {
 		if !inc.Readable {

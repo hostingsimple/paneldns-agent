@@ -74,6 +74,16 @@ systemctl start paneldns-agent-writeback.service || fail "paneldns-agent-writeba
 wait_log paneldns-agent-writeback.service '^apply-writebacks: WRITEBACK is off'
 journalctl -u paneldns-agent-writeback.service --no-pager -o cat | tail -n 4
 
+echo "== paneldns-agent-zones.service: the sandbox is set up and export-zones runs (D-45)"
+# No named.conf yet: the helper says so in the list and in its own message, and fails
+# with its own exit status (1), not systemd's (2xx).
+systemctl start paneldns-agent-zones.service 2>/dev/null && fail "export-zones succeeded without a named.conf"
+code="$(show paneldns-agent-zones.service ExecMainCode)" status="$(show paneldns-agent-zones.service ExecMainStatus)"
+journalctl -u paneldns-agent-zones.service --no-pager -o cat | tail -n 4
+[ "$code" = 1 ] && [ "$status" = 1 ] || fail "paneldns-agent-zones exited code=$code status=$status (2xx: systemd could not set up the sandbox)"
+journalctl -u paneldns-agent-zones.service --no-pager -o cat | grep -q '^export-zones: error: reading /etc/named.conf' || fail "export-zones' own message is missing"
+systemctl reset-failed paneldns-agent-zones.service 2>/dev/null || true
+
 echo "== paneldns-agent-writeback.path and paneldns-agent-accounts.timer start"
 systemctl start paneldns-agent-writeback.path paneldns-agent-accounts.timer
 [ "$(systemctl is-active paneldns-agent-writeback.path)" = active ] || fail "write-back path unit not active"
@@ -190,6 +200,77 @@ systemctl start paneldns-agent-accounts.service || fail "the accounts helper fai
 [ "$(as_agent cat "$exp")" = '{"alice":"alice@example.com"}' ] || fail "no export after the link tests"
 
 # probe UNIT: replace ExecStart with /ci/sandbox-probe.sh and print what it reports.
+echo "== the zone list helper reads a named.conf with an inline key; the agent user reads the list, not named.conf (D-45)"
+# As stock Plesk writes it: the rndc key inline. 0640 root:root, so only root reads it.
+cat > /etc/named.conf <<'EOF'
+options { directory "/var/named"; pid-file "/run/named/named.pid"; };
+key "rndc-key" { algorithm hmac-sha256; secret "Y2ktdGVzdC1vbmx5LXNlY3JldA=="; };
+controls { inet 127.0.0.1 port 953 allow { 127.0.0.1; } keys { "rndc-key"; }; };
+zone "ci.example" { type master; file "ci.example.db"; };
+EOF
+chmod 0640 /etc/named.conf
+systemctl start paneldns-agent-zones.service || fail "paneldns-agent-zones could not write the list: $(journalctl -u paneldns-agent-zones.service --no-pager -o cat | tail -n 5)"
+wait_log paneldns-agent-zones.service '^export-zones: 1 zones from /etc/named.conf'
+zl="$st/zonelist" zf="$st/zonelist/zones.json"
+[ "$(stat -c '%a %U %G' "$zl")" = "750 root paneldns-agent" ] || fail "zone list directory: $(stat -c '%a %U %G' "$zl")"
+[ "$(stat -c '%a %U %G' "$zf")" = "640 root paneldns-agent" ] || fail "zone list: $(stat -c '%a %U %G' "$zf")"
+as_agent grep -q '"ci.example"' "$zf" || fail "the agent user can't read the zone list: $(as_agent cat "$zf" 2>&1)"
+! grep -q 'secret\|rndc-key\|Y2ktdGVzdC1vbmx5\|controls\|953' "$zf" || fail "key material in the zone list: $(cat "$zf")"
+! as_agent cat /etc/named.conf >/dev/null 2>&1 || fail "the agent user can read named.conf"
+! as_agent sh -c ': >> "$1"' sh "$zf" 2>/dev/null || fail "the agent user can write the zone list"
+! as_agent touch "$zl/planted" 2>/dev/null || fail "the agent user can create files in $zl"
+
+echo "== the zone list helper's path unit follows named.conf (D-45)"
+# By hand, export-zones writes the watch list and reloads systemd.
+paneldns-agent export-zones | tail -n 3
+grep -qx 'PathChanged=/etc' /etc/systemd/system/paneldns-agent-zones.path.d/watch.conf || fail "watch list: $(cat /etc/systemd/system/paneldns-agent-zones.path.d/watch.conf)"
+systemctl start paneldns-agent-zones.path
+[ "$(systemctl is-active paneldns-agent-zones.path)" = active ] || fail "zones path unit not active"
+echo 'zone "ci2.example" { type master; file "ci2.example.db"; };' >> /etc/named.conf
+i=0
+until grep -q '"ci2.example"' "$zf"; do
+	i=$((i + 1)); [ "$i" -lt 30 ] || { journalctl -u paneldns-agent-zones.service --no-pager -o cat | tail -n 10; fail "the path unit did not refresh the list"; }
+	sleep 1
+done
+sed -i '/ci2.example/d' /etc/named.conf
+i=0
+while grep -q '"ci2.example"' "$zf"; do
+	i=$((i + 1)); [ "$i" -lt 30 ] || fail "the path unit did not drop a removed zone"
+	sleep 1
+done
+systemctl stop paneldns-agent-zones.path
+systemctl start paneldns-agent-zones.timer
+[ "$(systemctl is-active paneldns-agent-zones.timer)" = active ] || fail "zones timer not active"
+systemctl stop paneldns-agent-zones.timer
+
+echo "== an upgrade of an enrolled server: the list written, named.conf's ACL taken away, the helper enabled (D-45)"
+# What an older version left: the agent's read entry on named.conf (D-22) and an enabled agent.
+setfacl -m u:paneldns-agent:r /etc/named.conf
+as_agent cat /etc/named.conf >/dev/null || fail "test setup: the ACL doesn't give the agent read"
+rm -f "$zf"
+printf '{"source_id":"1","key_id":"1","url":"https://app.paneldns.example"}\n' > "$st/identity.json"
+chown paneldns-agent:paneldns-agent "$st/identity.json"
+systemctl enable paneldns-agent.service >/dev/null 2>&1
+rpm -U --replacepkgs "$pkg" || fail "reinstall (postinstall) failed"
+systemctl disable --now paneldns-agent.service >/dev/null 2>&1 || true
+[ -f "$zf" ] || fail "postinstall did not write the zone list"
+! getfacl -c /etc/named.conf 2>/dev/null | grep -q '^user:paneldns-agent:' || fail "postinstall left the agent's ACL on named.conf: $(getfacl -c /etc/named.conf)"
+! as_agent cat /etc/named.conf >/dev/null 2>&1 || fail "the agent user can still read named.conf after the upgrade"
+[ "$(systemctl is-enabled paneldns-agent-zones.path)" = enabled ] || fail "postinstall did not enable the zones path unit"
+[ "$(systemctl is-enabled paneldns-agent-zones.timer)" = enabled ] || fail "postinstall did not enable the zones timer"
+systemctl disable --now paneldns-agent-zones.path paneldns-agent-zones.timer >/dev/null 2>&1
+rm -f "$st/identity.json"
+# update-units made named.conf, which holds a key, inaccessible to the agent's unit. Keep
+# that drop-in for the probes below and make named.conf readable by everyone, as Plesk
+# does: the agent's sandbox must still refuse it. The upgrade's other drop-ins go, so
+# the probes see the packaged units.
+dd=/etc/systemd/system/paneldns-agent.service.d
+grep -qx 'InaccessiblePaths=-/etc/named.conf' "$dd/30-paneldns-named-keys.conf" || fail "no key-file drop-in after the upgrade: $(cat "$dd"/*.conf 2>&1)"
+rm -f "$dd/10-paneldns-network.conf" "$dd/20-paneldns-home.conf"
+rm -rf /etc/systemd/system/paneldns-agent-acl.path.d /etc/systemd/system/paneldns-agent-acl.service.d
+systemctl daemon-reload
+chmod 0644 /etc/named.conf
+
 echo "== --check as root runs its agent-user child in the agent's sandbox (systemd-run, second review)"
 # Not enrolled, so the report fails (exit 1); what matters is that the child ran at all: a
 # sandbox setting systemd-run refuses on this systemd would stop it before the report.
@@ -230,6 +311,9 @@ want 'write /usr denied' "/usr writable"
 want 'write state ok' "state directory not writable"
 want 'write accounts denied' "the agent can write the accounts helper's directory"
 want 'read accounts ok' "the agent can't read the accounts export in its own sandbox"
+want 'write zonelist denied' "the agent can write the zone list helper's directory"
+want 'read zonelist ok' "the agent can't read the zone list in its own sandbox"
+want 'read named.conf denied' "the agent can read named.conf in its own sandbox"
 want 'list /home denied' "/home visible (ProtectHome=yes not applied)"
 want 'read rndc.key denied' "/etc/rndc.key readable (InaccessiblePaths= not applied)"
 want 'tcp 127.0.0.1:9 blocked' "loopback reachable (IPAddressDeny= not applied)"
@@ -243,6 +327,19 @@ want 'user root' "fix-acls not running as root"
 want 'CapBnd 000000000000001c' "capability bounding set is not CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID"
 want 'write /etc denied' "/etc writable"
 want 'unix socket denied' "AF_UNIX allowed: the root service could reach systemd (RestrictAddressFamilies= not applied)"
+
+echo "== the zone list helper's sandbox (D-45)"
+systemctl reset-failed paneldns-agent-zones.service 2>/dev/null || true
+probe paneldns-agent-zones.service
+want 'user root' "export-zones not running as root"
+want 'CapBnd 0000000000000004' "zone list helper's capability bounding set is not CAP_DAC_READ_SEARCH alone"
+want 'NoNewPrivs 1' "zone list helper: NoNewPrivileges not applied"
+want 'write /etc denied' "zone list helper: /etc writable"
+want 'write state denied' "the zone list helper can write the agent's state directory (ReadWritePaths= wider than zonelist/)"
+want 'write zonelist ok' "the zone list helper can't write its own directory"
+want 'write accounts denied' "the zone list helper can write the accounts helper's directory"
+want 'read named.conf ok' "the zone list helper can't read a 0640 named.conf (CAP_DAC_READ_SEARCH)"
+want 'unix socket denied' "AF_UNIX allowed: the zone list helper could reach systemd (RestrictAddressFamilies= not applied)"
 
 echo "== the accounts helper's sandbox"
 systemctl reset-failed paneldns-agent-accounts.service 2>/dev/null || true
@@ -266,11 +363,12 @@ want 'write /etc denied' "write-back helper: /etc writable (ProtectSystem=strict
 want 'write /usr denied' "write-back helper: /usr writable"
 want 'write state ok' "write-back helper can't write the spool"
 want 'write accounts denied' "write-back helper can write the accounts helper's directory"
+want 'write zonelist denied' "write-back helper can write the zone list helper's directory"
 # whmapi1 talks to cPanel's services on this server: loopback is allowed (a closed
 # port refuses at once), everything else is denied (D-36).
 want 'tcp 127.0.0.1:9 refused' "loopback not reachable for whmapi1 (IPAddressAllow=localhost not applied)"
 
-rm -f /etc/rndc.key /tmp/wb-*.json
+rm -f /etc/rndc.key /etc/named.conf /tmp/wb-*.json
 rm -rf /usr/local/cpanel /var/cpanel
 rpm -e paneldns-agent
 echo "OK: services on $(. /etc/os-release && echo "$PRETTY_NAME")"

@@ -158,16 +158,19 @@ func buildCheckEnv(configPath, stateDir string) check.Env {
 	if unitsSupported {
 		env.UnitDropIns = func(zonePaths []string) []string {
 			home := enrol.UnderHome(zonePaths)
-			want := agentDropIns(networkAllow(cfg), home)
+			want := agentDropIns(networkAllow(cfg), home, nil)
 			if !home {
 				// Only the zones are known here, not every planned path
 				// ($INCLUDE files): a home drop-in may still be needed.
 				delete(want, agentHomeDropIn)
 			}
+			// Which of named's config files hold a key only root can tell
+			// (the agent never reads them, D-45).
+			delete(want, agentKeyConfDropIn)
 			return staleDropIns(want)
 		}
 	}
-	if src, err := newSource(cfg); err == nil {
+	if src, err := newSource(cfg, stateDir); err == nil {
 		env.Source = src
 	}
 	if cfg.OwnersFile != "" {

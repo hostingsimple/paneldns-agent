@@ -145,8 +145,17 @@ zone "new.example.com" { type master; file "/var/named/new.example.com.db"; };`,
 		t.Fatalf("no-default dirs %v", plan.NoDefault)
 	}
 	cmds, res := FixCommands(plan, FixOptions{UID: agentUID, Read: read})
-	if len(cmds) != 2 || res.Fine != 4 {
+	if len(cmds) != 3 || res.Fine != 3 {
 		t.Fatalf("commands %q, fine %d", cmds, res.Fine)
+	}
+	// D-45: the entry an older version gave the agent on named.conf goes.
+	if c := cmds["/etc/named.conf"]; len(c) != 1 || strings.Join(c[0][:4], " ") != "setfacl -n -x u:990" {
+		t.Fatalf("named.conf command %q", c)
+	}
+	// --strip-only (the package's upgrade step): the removals, no grant.
+	strip, _ := FixCommands(plan, FixOptions{UID: agentUID, Read: read, StripOnly: true})
+	if len(strip) != 2 || strip["/etc/named.conf"] == nil || strip["/var/named"] == nil {
+		t.Fatalf("strip-only commands %q", strip)
 	}
 	c := cmds["/var/named/new.example.com.db"]
 	if len(c) != 1 || strings.Join(c[0][:3], " ") != "setfacl -m u:990:r--,g::---,m::r--" || c[0][3] != Root+"/var/named/new.example.com.db" {
@@ -156,7 +165,7 @@ zone "new.example.com" { type master; file "/var/named/new.example.com.db"; };`,
 		t.Fatalf("zone directory command %q", c)
 	}
 	w := PlanWatch(plan)
-	if !reflect.DeepEqual(w.Watch, []string{"/etc", "/var/named"}) || !reflect.DeepEqual(w.Writable, []string{"/etc/named.conf", "/var/named"}) {
+	if !reflect.DeepEqual(w.Watch, []string{"/etc", "/var/named"}) || !reflect.DeepEqual(w.Writable, []string{"/var/named"}) {
 		t.Fatalf("watch %v writable %v", w.Watch, w.Writable)
 	}
 }

@@ -22,7 +22,20 @@ type ACLPlan struct {
 	Read     []string // files: u:paneldns-agent:r
 	Dirs     []string // zone directories: u:paneldns-agent:rx plus default u:paneldns-agent:r (not on NoDefault ones)
 	Traverse []string // parent directories not searchable by others: u:paneldns-agent:x
-	Skipped  []string // files deliberately left unreadable (key material)
+	// Skipped are files deliberately left unreadable: named.conf and every
+	// include. Only root reads them (the zone list helper, D-45); fix-acls
+	// removes any entry the agent has on them (Strip).
+	Skipped []string
+	// KeyConfig are the files of Skipped that hold key statements (an
+	// inline key, as stock Plesk writes, or a key-only include).
+	KeyConfig []string
+	// Inaccessible is what the agent's unit makes inaccessible for them
+	// (InaccessiblePaths=, D-45), for a file others can read: the file's
+	// directory when it is inside named's chroot and holds nothing the agent
+	// reads (Plesk's /var/named/run-root/etc), else the file itself. A panel
+	// that replaces the file (Plesk does, on every DNS change) takes a mount
+	// on the file away in the running service; one on the directory stays.
+	Inaccessible []string
 	// NoDefault are the zone directories (of Dirs) that also hold, or are where
 	// tools write, configuration or key files: they get rx but never a default
 	// ACL, which a key file created there later would inherit (review A-7).
@@ -107,15 +120,16 @@ func PlanACLs(cfg config.Config) (*ACLPlan, error) {
 	// includes): key files are kept, and created, next to it.
 	confDirs := map[string]bool{}
 	var keyDirs []string
+	namedDir := ""
 	if cfg.ZoneSource == config.SourceBIND {
 		l := &namedconf.Loader{ReadFile: readRooted, Glob: globRooted, Chroot: cfg.Chroot}
 		conf, err := namedconf.Read(l, cfg.ZonesFile, cfg.View)
 		if err != nil {
 			return nil, err
 		}
-		if err := namedconf.InlineKeyError(conf.InlineKeys, cfg.Chroot); err != nil {
-			return nil, err
-		}
+		// D-45: the agent never reads named.conf or an include, whatever
+		// they hold: the root helper exports the zone list. So a key
+		// written in named.conf (stock Plesk) no longer stops anything.
 		files := []string{cfg.ZonesFile}
 		confDirs[path.Dir(cfg.ZonesFile)] = true
 		for _, inc := range conf.Includes {
@@ -124,20 +138,35 @@ func PlanACLs(cfg config.Config) (*ACLPlan, error) {
 				files = append(files, inc.Path)
 			}
 		}
+		confFiles := map[string]bool{}
 		for _, f := range files {
-			hasKey, hasOther, err := classify(f)
+			if confFiles[f] {
+				continue
+			}
+			confFiles[f] = true
+			hasKey, _, err := classify(f)
 			if err != nil {
 				return nil, err
 			}
-			if hasKey && f != cfg.ZonesFile && !hasOther {
-				// A separate key file: never readable by the agent.
-				p.Skipped = append(p.Skipped, f)
-				continue
+			p.Skipped = append(p.Skipped, f)
+			if hasKey {
+				p.KeyConfig = append(p.KeyConfig, f)
 			}
-			read[f] = true
+		}
+		// The agent must never need a config file: one named as a zone file
+		// or $INCLUDEd by a zone is refused rather than made readable.
+		isConfig := func(f string) error {
+			if confFiles[f] {
+				return fmt.Errorf("%s is named's configuration (named.conf or an include), which the agent must never read; a zone can't use it as its file or $INCLUDE it", f)
+			}
+			return nil
 		}
 		allowed := []string{conf.Directory}
+		namedDir = conf.Directory
 		for _, z := range conf.Zones {
+			if err := isConfig(z.File); err != nil {
+				return nil, fmt.Errorf("zone %s: %w", z.Name, err)
+			}
 			read[z.File] = true
 			if _, err := statFunc(rooted(z.Journal)); err == nil {
 				read[z.Journal] = true
@@ -157,6 +186,9 @@ func PlanACLs(cfg config.Config) (*ACLPlan, error) {
 			}
 			p.Warnings = append(p.Warnings, warns...)
 			for _, f := range incs {
+				if err := isConfig(f); err != nil {
+					return nil, fmt.Errorf("zone %s: %w", z.Name, err)
+				}
 				read[f] = true
 				dirs[path.Dir(f)] = true
 			}
@@ -203,8 +235,43 @@ func PlanACLs(cfg config.Config) (*ACLPlan, error) {
 	p.Dirs = sortedKeys(dirs)
 	p.Traverse = sortedKeys(traverse)
 	p.KeyDirs = keyDirs
+	p.Inaccessible = p.inaccessible(cfg.Chroot, namedDir)
 	p.planKeyDirs(cfg.Chroot, confDirs, read)
 	return p, nil
+}
+
+// inaccessible works out Inaccessible from KeyConfig: a directory inside
+// the chroot that the agent needs nothing from (no planned file, zone
+// directory or traversed directory in it or below it, and not named's
+// directory) is hidden whole; otherwise only the file is. Never a
+// directory outside a chroot: /etc holds what every process needs.
+func (p *ACLPlan) inaccessible(chroot, namedDir string) []string {
+	if chroot != "" {
+		chroot = strings.TrimSuffix(path.Clean(chroot), "/")
+	}
+	// The agent needs d when it reads something in or below it, or when d
+	// and named's directory (where relative $INCLUDEs resolve) overlap.
+	used := func(d string) bool {
+		if namedDir != "" && (d == namedDir || strings.HasPrefix(d, namedDir+"/") || strings.HasPrefix(namedDir, d+"/")) {
+			return true
+		}
+		for _, n := range append(append(append([]string{}, p.Read...), p.Dirs...), p.Traverse...) {
+			if n == d || strings.HasPrefix(n, d+"/") {
+				return true
+			}
+		}
+		return false
+	}
+	out := map[string]bool{}
+	for _, f := range p.KeyConfig {
+		d := path.Dir(f)
+		if chroot != "" && strings.HasPrefix(d, chroot+"/") && !used(d) {
+			out[d] = true
+		} else {
+			out[f] = true
+		}
+	}
+	return sortedKeys(out)
 }
 
 // planKeyDirs fills NoDefault and Strip (review A-7). A default ACL on a
@@ -262,11 +329,35 @@ func (p *ACLPlan) planKeyDirs(chroot string, confDirs, read map[string]bool) {
 	if len(strip) > 0 {
 		p.Strip = sortedKeys(strip)
 	}
-	// No ACL can take away what the mode gives everyone.
+	// No ACL can take away what the mode gives everyone. Config files
+	// without a key are only kept from the agent because it doesn't need
+	// them (D-45): their mode is the panel's business.
+	plainConf := map[string]bool{}
+	for _, s := range p.Skipped {
+		plainConf[s] = true
+	}
+	for _, k := range p.KeyConfig {
+		delete(plainConf, k)
+	}
+	keyConf := map[string]bool{}
+	for _, k := range p.KeyConfig {
+		keyConf[k] = true
+	}
 	for _, k := range p.Strip {
-		if fi, err := statFunc(rooted(k)); err == nil && fi.Mode().Perm()&0o004 != 0 {
-			p.Warnings = append(p.Warnings, fmt.Sprintf("key file %s has mode %04o: every local user can read it; chmod o-r it", k, fi.Mode().Perm()))
+		if plainConf[k] {
+			continue
 		}
+		fi, err := statFunc(rooted(k))
+		if err != nil || fi.Mode().Perm()&0o004 == 0 {
+			continue
+		}
+		if keyConf[k] {
+			// named re-reads its configuration as its own user on a reload:
+			// chmod o-r alone would stop that where the file is root:root.
+			p.Warnings = append(p.Warnings, fmt.Sprintf("%s holds a key and has mode %04o: every local user can read it (the agent's unit can't: InaccessiblePaths=); make it 0640 with named's group (bind or named) so named can still read it", k, fi.Mode().Perm()))
+			continue
+		}
+		p.Warnings = append(p.Warnings, fmt.Sprintf("key file %s has mode %04o: every local user can read it; chmod o-r it", k, fi.Mode().Perm()))
 	}
 }
 
@@ -324,8 +415,8 @@ func globRooted(p string) ([]string, error) {
 	return m, err
 }
 
-// classify reports whether a config file has key statements and whether
-// it has anything else.
+// classify reports whether a config file has key statements (at top level
+// or directly in a view) and whether it has anything else.
 func classify(f string) (hasKey, hasOther bool, err error) {
 	b, err := readRooted(f)
 	if err != nil {
@@ -335,11 +426,10 @@ func classify(f string) (hasKey, hasOther bool, err error) {
 	if err != nil {
 		return false, false, err
 	}
+	hasKey = len(namedconf.KeyStatements(stmts)) > 0
 	for _, s := range stmts {
 		switch s.Name() {
-		case "key", "tsig-keygen":
-			hasKey = true
-		case "include":
+		case "key", "tsig-keygen", "include":
 		default:
 			hasOther = true
 		}

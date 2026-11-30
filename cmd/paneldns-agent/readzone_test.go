@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hostingsimple/paneldns-agent/internal/config"
 	"github.com/hostingsimple/paneldns-agent/internal/zonefile"
 )
 
@@ -30,6 +31,11 @@ zone "mapped.example" { type master; file "`+dir+`/mapped.example.db"; };
 `), 0o644)
 	conf := dir + "/paneldns-agent.conf"
 	os.WriteFile(conf, []byte("PANELDNS_URL=https://app.example.com\nZONES_FILE="+dir+"/named.conf\n"), 0o640)
+	cfg, err := config.Load(conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeZoneList(t, dir, cfg) // the agent reads the list root writes (D-45)
 
 	geteuid = func() int { return 0 }
 	var out, errb bytes.Buffer
@@ -43,7 +49,7 @@ zone "mapped.example" { type master; file "`+dir+`/mapped.example.db"; };
 		}
 	}
 	out.Reset()
-	if code := realMain([]string{"read-zone", "--config", conf, "mapped.example"}, &out, &errb); code != 0 {
+	if code := realMain([]string{"read-zone", "--config", conf, "--state-dir", dir, "mapped.example"}, &out, &errb); code != 0 {
 		t.Fatalf("code %d: %s", code, errb.String())
 	}
 	c, err := parseReadZone(out.Bytes(), nil, nil)

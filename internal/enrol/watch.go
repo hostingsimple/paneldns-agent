@@ -21,7 +21,10 @@ const (
 type WatchList struct {
 	// Watch are the directories the path unit watches (PathChanged=):
 	// every zone directory and the directory of every other planned file
-	// (named.conf, its includes, the owner file).
+	// (the owner file, $INCLUDEd files), and of named.conf and its includes:
+	// the agent no longer reads those (D-45), but a panel that writes a new
+	// zone file before it declares the zone needs a pass after named.conf
+	// changed.
 	Watch []string
 	// Writable are the only paths the service may change (ReadWritePaths=):
 	// the zone directories, and each planned file or traversed directory
@@ -77,6 +80,14 @@ func PlanWatch(p *ACLPlan) WatchList {
 	for _, d := range p.Traverse {
 		if ok(d) {
 			writable[d] = true
+		}
+	}
+	// named.conf and its includes: watched, never made writable (the
+	// watcher only ever takes the agent's entry away from them, which the
+	// package's upgrade step has done; D-45).
+	for _, f := range p.Skipped {
+		if d := path.Dir(f); unitSafe(f) && ok(d) {
+			watch[d] = true
 		}
 	}
 	w.Watch = sortedKeys(watch)
@@ -161,3 +172,6 @@ func (w WatchList) ServiceDropIn() string {
 	}
 	return b.String()
 }
+
+// UnitSafe reports whether a path can go into a unit file as it is.
+func UnitSafe(s string) bool { return unitSafe(s) }

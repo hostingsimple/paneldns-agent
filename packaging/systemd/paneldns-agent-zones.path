@@ -1,0 +1,34 @@
+# paneldns-agent-zones.path: rewrites the agent's zone list when named.conf
+# changes (docs/DECISIONS.md D-45).
+#
+# The agent never reads named.conf (it may hold keys); root does, in
+# paneldns-agent-zones.service, and writes the zone list the agent reads.
+# This unit watches the directories of named.conf and of its includes (as
+# named names them and, for a link such as Plesk's /etc/named.conf, where it
+# leads) and the agent's config, and starts that service when a file there
+# is written, created, renamed or removed. paneldns-agent-zones.timer runs it
+# every ten minutes as well.
+#
+# The directories differ per server: `paneldns-agent enrol`, update-units
+# and `paneldns-agent export-zones` run by hand as root write them to
+# /etc/systemd/system/paneldns-agent-zones.path.d/watch.conf.
+
+[Unit]
+Description=PanelDNS agent: watch named.conf for the zone list
+Documentation=https://github.com/hostingsimple/paneldns-agent/blob/main/docs/INSTALL.md
+
+[Path]
+# The agent's config (ZONES_FILE, CHROOT, VIEW); named.conf's directories
+# come from the drop-in.
+PathChanged=/etc/paneldns-agent.conf
+Unit=paneldns-agent-zones.service
+# Events that arrive while the service runs merge into that run; the helper
+# passes again while the list keeps changing. The limit only stops a runaway
+# loop; hitting it stops the watcher until
+# `systemctl restart paneldns-agent-zones.path` (the timer still runs), and
+# `paneldns-agent --check` reports that.
+TriggerLimitIntervalSec=10s
+TriggerLimitBurst=2000
+
+[Install]
+WantedBy=paths.target

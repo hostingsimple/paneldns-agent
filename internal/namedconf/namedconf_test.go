@@ -290,9 +290,10 @@ view "external" { zone "b.example" { type master; file "b.db"; key-directory "ke
 }
 
 // Plesk Obsidian 18.0.82 on Debian 12 (measured): named.conf, in the
-// /var/named/run-root chroot, holds the rndc key inline, so it is refused
-// with directions for the chroot; with the key moved to a key-only include
-// (named.conf keeps the controls block) it is not, and Plesk's zones read.
+// /var/named/run-root chroot, holds the rndc key inline, which is found
+// (enrol reports it; D-45); with the key moved to a key-only include
+// (named.conf keeps the controls block) it is not, and Plesk's zones read
+// either way.
 func TestPleskInlineKey(t *testing.T) {
 	const chroot = "/var/named/run-root"
 	opts := "version \"none\";\n"
@@ -304,14 +305,8 @@ func TestPleskInlineKey(t *testing.T) {
 	if len(c.InlineKeys) != 1 || c.InlineKeys[0].Line != 13 || c.InlineKeys[0].Name != "rndc-key" {
 		t.Fatalf("inline keys %+v", c.InlineKeys)
 	}
-	msg := InlineKeyError(c.InlineKeys, chroot).Error()
-	for _, want := range []string{chroot + "/etc/named.conf:13", chroot + "/etc/named.keys.conf", `include "/etc/named.keys.conf";`, "bind on Debian"} {
-		if !strings.Contains(msg, want) {
-			t.Errorf("message lacks %q: %s", want, msg)
-		}
-	}
-	if strings.Contains(InlineKeyError(c.InlineKeys, "").Error(), "chroot") {
-		t.Error("message without a chroot mentions one")
+	if got := c.InlineKeys[0].String(); got != chroot+`/etc/named.conf:13 (key "rndc-key")` {
+		t.Errorf("key reference %q", got)
 	}
 	pleskZone := func(c *Conf) bool {
 		for _, z := range c.Zones {

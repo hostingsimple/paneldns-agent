@@ -1,7 +1,6 @@
 package namedconf
 
 import (
-	"errors"
 	"fmt"
 	"path"
 	"sort"
@@ -37,7 +36,8 @@ type Conf struct {
 	Includes []Include
 	// PidFile is named's pid file as a host path ("" = named's default).
 	PidFile string
-	// InlineKeys are key statements in files the agent reads.
+	// InlineKeys are key statements in named.conf or in an include that
+	// also holds other configuration (enrol reports them; D-45).
 	InlineKeys []KeyRef
 	// KeyDirs are the DNSSEC key directories named.conf sets with
 	// key-directory (options, any view, any zone), as host paths, sorted.
@@ -303,29 +303,4 @@ func integrity(zone, view, opts []*Stmt) string {
 		return "local-sibling"
 	}
 	return "local"
-}
-
-// ErrInlineKey means a key secret sits in a file the agent must read.
-var ErrInlineKey = errors.New("named.conf holds a key secret in a file the agent reads")
-
-// InlineKeyError explains which key statements to move, or returns nil.
-// chroot is named's chroot (CHROOT): there the key file lives inside it,
-// and named.conf names it by the path named sees, without the prefix
-// (Plesk's /var/named/run-root, measured on Plesk Obsidian 18.0.82).
-func InlineKeyError(keys []KeyRef, chroot string) error {
-	if len(keys) == 0 {
-		return nil
-	}
-	locs := make([]string, len(keys))
-	for i, k := range keys {
-		locs[i] = k.String()
-	}
-	const inNamed = "/etc/named.keys.conf"
-	where := fmt.Sprintf("for example %s, mode 0640, owner root and named's group (named, or bind on Debian and Ubuntu)", inNamed)
-	include := fmt.Sprintf("include that file from named.conf (include %q;)", inNamed)
-	if c := strings.TrimRight(chroot, "/"); c != "" {
-		where = fmt.Sprintf("for example %s%s, inside named's chroot, mode 0640, owner root and named's group (named, or bind on Debian and Ubuntu)", c, inNamed)
-		include = fmt.Sprintf("include that file from named.conf by the path named sees in its chroot (include %q;)", inNamed)
-	}
-	return fmt.Errorf("%w: %s. Move each key statement into a separate file that holds only key statements (%s), %s, and don't grant paneldns-agent read access to it", ErrInlineKey, strings.Join(locs, ", "), where, include)
 }

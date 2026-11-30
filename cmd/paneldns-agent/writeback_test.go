@@ -29,7 +29,11 @@ func rootSeams(t *testing.T, panel string) {
 	// The helper reads zones as the agent user through systemd-run (D-44);
 	// the tests read in process, as read-zone itself does.
 	helperZoneReader = func(cfg config.Config, _ string) func(context.Context, string) (*zonefile.Canonical, error) {
-		src, err := newSource(cfg)
+		// The agent reads the zone list root writes (D-45); a named.conf
+		// root can't read gives a list that says so, as export-zones writes.
+		dir := t.TempDir()
+		writeZoneListAny(t, dir, cfg)
+		src, err := newSource(cfg, dir)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -138,8 +142,8 @@ func TestAccountsDirAgrees(t *testing.T) {
 		t.Error("accounts unit: StateDirectory= set")
 	}
 	agent := unitSettings(t, "paneldns-agent.service")
-	if got := agent["ReadOnlyPaths"]; len(got) != 1 || got[0] != "-"+dir {
-		t.Errorf("agent unit: ReadOnlyPaths=%q, want -%s", got, dir)
+	if got := agent["ReadOnlyPaths"]; len(got) != 2 || got[0] != "-"+dir {
+		t.Errorf("agent unit: ReadOnlyPaths=%q, want -%s and the zone list's", got, dir)
 	}
 	read := func(name string) string {
 		b, err := os.ReadFile(filepath.Join("..", "..", name))
@@ -326,7 +330,6 @@ func TestRootHelperUnitsOnSystemd239(t *testing.T) {
 		// system is read-only but for the spool, and the helper keeps only
 		// what taking the agent's spool and leaving its results needs.
 		"ProtectSystem": "strict", "ReadWritePaths": "/var/lib/paneldns-agent",
-		"ReadOnlyPaths":         "-/var/lib/paneldns-agent/accounts",
 		"CapabilityBoundingSet": "CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN", "AmbientCapabilities": "",
 		"PrivateTmp": "yes", "PrivateDevices": "yes", "ProtectHome": "yes",
 		"RestrictAddressFamilies": "AF_UNIX AF_INET AF_INET6", "SystemCallFilter": "@system-service",
@@ -335,6 +338,10 @@ func TestRootHelperUnitsOnSystemd239(t *testing.T) {
 		if len(wb[k]) != 1 || wb[k][0] != v {
 			t.Errorf("writeback: %s=%q, want %q", k, wb[k], v)
 		}
+	}
+	// The root helpers' directories (D-41, D-45) are not this helper's.
+	if got := wb["ReadOnlyPaths"]; !reflect.DeepEqual(got, []string{"-/var/lib/paneldns-agent/accounts", "-/var/lib/paneldns-agent/zonelist"}) {
+		t.Errorf("writeback: ReadOnlyPaths=%q", got)
 	}
 	// No unit of the package may rely on "none" alone.
 	ents, err := os.ReadDir(filepath.Join("..", "..", "packaging", "systemd"))

@@ -23,6 +23,7 @@ import (
 	"github.com/hostingsimple/paneldns-agent/internal/source"
 	"github.com/hostingsimple/paneldns-agent/internal/state"
 	"github.com/hostingsimple/paneldns-agent/internal/version"
+	"github.com/hostingsimple/paneldns-agent/internal/zonelist"
 )
 
 // agent is everything a running agent needs, shared by run and --check.
@@ -56,11 +57,13 @@ func newLogger(level string, w io.Writer) *slog.Logger {
 	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: l}))
 }
 
-// newSource builds the zone source the config names.
-func newSource(cfg config.Config) (source.Source, error) {
+// newSource builds the zone source the config names. A BIND source takes
+// its zones from the zone list in stateDir, which root makes from
+// named.conf: the agent never reads named.conf (D-45).
+func newSource(cfg config.Config, stateDir string) (source.Source, error) {
 	switch cfg.ZoneSource {
 	case config.SourceBIND:
-		return &source.BIND{ConfFile: cfg.ZonesFile, Chroot: cfg.Chroot, View: cfg.View}, nil
+		return &source.BIND{ConfFile: cfg.ZonesFile, Chroot: cfg.Chroot, View: cfg.View, ZoneList: zonelist.Path(stateDir)}, nil
 	case config.SourcePowerDNSAPI:
 		return &source.PowerDNS{BaseURL: cfg.PDNSAPIURL, KeyFile: cfg.PDNSAPIKeyFile}, nil
 	}
@@ -104,7 +107,7 @@ func loadAgent(configPath, stateDir string, log *slog.Logger) (*agent, error) {
 	if a.id.URL != "" && a.id.URL != cfg.URL {
 		log.Warn("PANELDNS_URL differs from the URL used at enrolment; using PANELDNS_URL", "config", cfg.URL, "enrolled", a.id.URL)
 	}
-	a.src, err = newSource(cfg)
+	a.src, err = newSource(cfg, stateDir)
 	if err != nil {
 		return a, err
 	}

@@ -46,8 +46,9 @@ var zoneArgRe = regexp.MustCompile(`^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?(?:\
 func cmdReadZone(args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("read-zone", stderr)
 	configPath := fs.String("config", config.DefaultPath, "config file")
+	stateDir := fs.String("state-dir", config.StateDir, "state directory (its zone list, D-45)")
 	if fs.Parse(args) != nil || fs.NArg() != 1 {
-		fmt.Fprintln(stderr, "usage: paneldns-agent read-zone [--config FILE] ZONE")
+		fmt.Fprintln(stderr, "usage: paneldns-agent read-zone [--config FILE] [--state-dir DIR] ZONE")
 		return 2
 	}
 	if geteuid() == 0 {
@@ -64,7 +65,7 @@ func cmdReadZone(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "read-zone:", err)
 		return 1
 	}
-	src, err := newSource(cfg)
+	src, err := newSource(cfg, *stateDir)
 	if err != nil {
 		fmt.Fprintln(stderr, "read-zone:", err)
 		return 1

@@ -39,7 +39,7 @@ func afterEnrol(o afterOptions) func(context.Context, config.Config, enrol.Detec
 			fmt.Fprintln(o.out, "warning:", w)
 		}
 		for _, s := range plan.Skipped {
-			fmt.Fprintf(o.out, "Not readable by the agent (key material): %s\n", s)
+			fmt.Fprintf(o.out, "Not readable by the agent (named's configuration; root gives it the zone list): %s\n", s)
 		}
 		if o.noACL {
 			fmt.Fprintln(o.out, "--no-acl: run these yourself:")
@@ -65,8 +65,21 @@ func afterEnrol(o afterOptions) func(context.Context, config.Config, enrol.Detec
 
 		// The agent unit's drop-ins: the addresses in denied ranges it needs,
 		// and home directories readable when zone data lives there.
-		if _, err := syncAgentUnits(agentDropIns(networkAllow(cfg), planHome(plan)), o.out); err != nil {
+		if _, err := syncAgentUnits(agentDropIns(networkAllow(cfg), planHome(plan), plan.Inaccessible), o.out); err != nil {
 			return err
+		}
+		// The zone list (D-45): the agent never reads named.conf, so root
+		// writes the list now, before the self-check reads it, and the
+		// helper's path unit watches named.conf's directories from here on.
+		bind := cfg.ZoneSource == config.SourceBIND
+		if bind {
+			_, gid, err := lookupAgentIDs()
+			if err != nil {
+				return err
+			}
+			if code := runExportZones(cfg, o.stateDir, gid, exportOptions{noReload: true, out: o.out}); code != 0 {
+				return errors.New("writing the zone list failed; see the error above")
+			}
 		}
 		// The root ACL watcher's drop-ins: written even with --no-acl or
 		// --no-start, so enabling it later needs only systemctl.
@@ -89,6 +102,17 @@ func afterEnrol(o afterOptions) func(context.Context, config.Config, enrol.Detec
 			fmt.Fprintln(o.out, "warning:", err)
 		} else {
 			fmt.Fprintf(o.out, "ACL watcher %s enabled: it restores the agent's read access when the panel writes zone files\n", enrol.ACLPathUnit)
+		}
+		if bind && o.noStart {
+			fmt.Fprintf(o.out, "--no-start: the zone list helper is not enabled; enable it with: systemctl enable --now %s %s\n", enrol.ZonesPathUnit, enrol.ZonesTimerUnit)
+		} else if bind {
+			if err := systemctl(o.out, "enable", enrol.ZonesPathUnit, enrol.ZonesTimerUnit); err != nil {
+				return err
+			}
+			if err := systemctl(o.out, "restart", enrol.ZonesPathUnit, enrol.ZonesTimerUnit); err != nil {
+				return err
+			}
+			fmt.Fprintf(o.out, "Zone list helper %s and %s enabled: root re-reads named.conf when it changes, and the agent reads only the list\n", enrol.ZonesPathUnit, enrol.ZonesTimerUnit)
 		}
 
 		fmt.Fprintln(o.out, "\nRunning paneldns-agent --check as", enrol.User, "in the service's sandbox ...")

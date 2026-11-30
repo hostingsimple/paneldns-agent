@@ -103,7 +103,7 @@ search example.com
 func TestAgentDropIns(t *testing.T) {
 	withUnits(t)
 	var out bytes.Buffer
-	want := agentDropIns([]string{"127.0.0.53", "10.0.0.2"}, true)
+	want := agentDropIns([]string{"127.0.0.53", "10.0.0.2"}, true, []string{"/var/named/run-root/etc/named.conf", "/etc/bad path.conf"})
 	if changed, err := syncAgentUnits(want, &out); err != nil || !changed {
 		t.Fatalf("changed %v err %v", changed, err)
 	}
@@ -115,6 +115,12 @@ func TestAgentDropIns(t *testing.T) {
 	if !strings.Contains(string(b), "[Service]\nProtectHome=read-only\n") {
 		t.Fatalf("home drop-in %q", b)
 	}
+	// D-45: named's config files that hold a key, inaccessible to the agent
+	// (a path a unit file can't hold is left out).
+	b, _ = os.ReadFile(agentKeyConfDropIn)
+	if !strings.Contains(string(b), "[Service]\nInaccessiblePaths=-/var/named/run-root/etc/named.conf\n") {
+		t.Fatalf("key config drop-in %q", b)
+	}
 	if s := staleDropIns(want); len(s) != 0 {
 		t.Fatalf("stale right after writing: %v", s)
 	}
@@ -122,14 +128,14 @@ func TestAgentDropIns(t *testing.T) {
 		t.Fatal("rewrote unchanged drop-ins")
 	}
 	// Nothing needed: both go.
-	none := agentDropIns(nil, false)
-	if s := staleDropIns(none); len(s) != 2 {
+	none := agentDropIns(nil, false, nil)
+	if s := staleDropIns(none); len(s) != 3 {
 		t.Fatalf("stale %v", s)
 	}
 	if _, err := syncAgentUnits(none, &out); err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range []string{agentNetDropIn, agentHomeDropIn} {
+	for _, p := range []string{agentNetDropIn, agentHomeDropIn, agentKeyConfDropIn} {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
 			t.Errorf("%s left: %v", p, err)
 		}

@@ -20,6 +20,7 @@ import (
 	"github.com/hostingsimple/paneldns-agent/internal/source"
 	"github.com/hostingsimple/paneldns-agent/internal/state"
 	"github.com/hostingsimple/paneldns-agent/internal/zonefile"
+	"github.com/hostingsimple/paneldns-agent/internal/zonelist"
 )
 
 type fakeSrc struct {
@@ -204,23 +205,52 @@ func TestCheckZone(t *testing.T) {
 	}
 }
 
-type inlineKeySrc struct{ *fakeSrc }
-
-func (s inlineKeySrc) List(ctx context.Context) (*source.Listing, error) {
-	l, err := s.fakeSrc.List(ctx)
-	if err == nil {
-		l.InlineKey = namedconf.InlineKeyError([]namedconf.KeyRef{{File: "/etc/named.conf", Line: 12, Name: "rndc-key"}}, "")
+// D-45: a BIND source reading the zone list says so, and the helper units
+// that keep it current are checked: off is a warning, never a failure.
+func TestCheckZoneList(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("zone paths with a drive letter don't resolve like Unix paths")
 	}
-	return l, err
-}
-
-func TestCheckRefusesInlineKey(t *testing.T) {
-	env := baseEnv(t)
-	env.State.Zones = map[string]*state.Zone{}
-	env.Source = inlineKeySrc{env.Source.(*fakeSrc)}
-	r := Run(context.Background(), env)
-	if !r.Failed() || !strings.Contains(messages(r, Fail), `/etc/named.conf:12 (key "rndc-key")`) || !strings.Contains(messages(r, Fail), "separate file") {
-		t.Fatalf("inline key not refused:\n%s", messages(r, Fail))
+	dir := filepath.ToSlash(t.TempDir())
+	os.WriteFile(dir+"/example.com.db", []byte(zone), 0o644)
+	os.WriteFile(dir+"/named.conf", []byte(`key "rndc-key" { secret "c2VjcmV0"; };
+options { directory "`+dir+`"; };
+zone "example.com" { type master; file "example.com.db"; };`), 0o644)
+	lst := zonelist.Build(&namedconf.Loader{ReadFile: os.ReadFile}, dir+"/named.conf", "", "")
+	data, _ := zonelist.Marshal(lst)
+	os.Remove(dir + "/named.conf") // the agent can't read it; it doesn't need to
+	listPath := dir + "/zones.json"
+	os.WriteFile(listPath, data, 0o640)
+	for _, tt := range []struct {
+		name   string
+		active string
+		status Status
+		want   string
+	}{
+		{"running", "active", OK, "zone list helper paneldns-agent-zones.path and paneldns-agent-zones.timer: active, enabled"},
+		{"off", "inactive", Warn, "systemctl enable --now paneldns-agent-zones.path paneldns-agent-zones.timer"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			env := baseEnv(t)
+			env.Source = &source.BIND{ConfFile: dir + "/named.conf", ZoneList: listPath}
+			env.Systemctl = func(args ...string) (string, error) {
+				switch args[0] {
+				case "is-active":
+					return tt.active, nil
+				}
+				return "enabled", nil
+			}
+			r := Run(context.Background(), env)
+			if got := messages(r, tt.status); !strings.Contains(got, tt.want) {
+				t.Fatalf("%s messages lack %q:\n%s", tt.status, tt.want, got)
+			}
+			if got := messages(r, Info); !strings.Contains(got, "zones from "+listPath) {
+				t.Fatalf("no zone list line:\n%s", got)
+			}
+			if got := messages(r, OK); !strings.Contains(got, "1 zones to sync") {
+				t.Fatalf("zones not listed from the list:\n%s", got)
+			}
+		})
 	}
 }
 

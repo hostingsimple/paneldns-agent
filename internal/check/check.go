@@ -189,6 +189,7 @@ func Run(ctx context.Context, env Env) *Result {
 	checkConfig(r, env)
 	listing := checkBackend(ctx, r, env, cfg)
 	checkACLWatcher(r, env, listing)
+	checkZoneList(r, env, listing)
 	checkUnitDropIns(r, env, cfg, listing)
 	checkSandbox(r, env)
 	checkGuard(r, env)
@@ -265,11 +266,8 @@ func checkBackend(ctx context.Context, r *Result, env Env, cfg config.Config) *s
 	for _, w := range listing.Warnings {
 		r.add("zones", Warn, "%s", w)
 	}
-	if listing.InlineKey != nil {
-		r.add("zones", Fail, "%v", listing.InlineKey)
-	}
 	for _, u := range listing.Unreadable {
-		r.add("zones", Info, "not readable (expected for key files): %s", u)
+		r.add("zones", Info, "not readable: %s", u)
 	}
 
 	ex := filter.NewExcluder(cfg.Exclude)
@@ -326,6 +324,52 @@ func checkBackend(ctx context.Context, r *Result, env Env, cfg config.Config) *s
 // ACLPathUnit is the root ACL watcher (docs/DECISIONS.md D-30).
 const ACLPathUnit = "paneldns-agent-acl.path"
 
+// The zone list helper's units (docs/DECISIONS.md D-45).
+const (
+	ZonesPathUnit  = "paneldns-agent-zones.path"
+	ZonesTimerUnit = "paneldns-agent-zones.timer"
+)
+
+// unitState is the first line of a systemctl is-active / is-enabled answer,
+// or "not installed".
+func unitState(s string) string {
+	s, _, _ = strings.Cut(s, "\n")
+	if strings.Contains(s, "No such file") || strings.Contains(s, "not found") {
+		return "not installed"
+	}
+	return s
+}
+
+// checkZoneList reports where a BIND source's zones come from (the list
+// root writes; the agent never reads named.conf, D-45) and whether the
+// helper that keeps the list current runs.
+func checkZoneList(r *Result, env Env, listing *source.Listing) {
+	b, ok := env.Source.(*source.BIND)
+	if !ok || b.ZoneList == "" {
+		return
+	}
+	if fi, err := os.Stat(b.ZoneList); err == nil && listing != nil {
+		r.add("zones", Info, "zones from %s, written %s by the root helper (the agent never reads named.conf)", b.ZoneList, fi.ModTime().UTC().Format(time.RFC3339))
+	}
+	if env.Systemctl == nil {
+		return
+	}
+	for _, u := range []string{ZonesPathUnit, ZonesTimerUnit} {
+		active, aerr := env.Systemctl("is-active", u)
+		enabled, _ := env.Systemctl("is-enabled", u)
+		if aerr != nil && active == "" {
+			r.add("zones", Info, "zone list helper %s: can't ask systemd (%v)", u, aerr)
+			return
+		}
+		active, enabled = unitState(active), unitState(enabled)
+		if active != "active" || enabled != "enabled" {
+			r.add("zones", Warn, "zone list helper %s: %s, %s; zones added to or removed from named.conf reach the agent only when root runs paneldns-agent export-zones. As root run: systemctl enable --now %s %s", u, active, enabled, ZonesPathUnit, ZonesTimerUnit)
+			return
+		}
+	}
+	r.add("zones", OK, "zone list helper %s and %s: active, enabled", ZonesPathUnit, ZonesTimerUnit)
+}
+
 // checkACLWatcher reports whether the root ACL watcher runs, and whether
 // it watches every zone directory.
 func checkACLWatcher(r *Result, env Env, listing *source.Listing) {
@@ -338,14 +382,7 @@ func checkACLWatcher(r *Result, env Env, listing *source.Listing) {
 		r.add("zones", Info, "ACL watcher %s: can't ask systemd (%v)", ACLPathUnit, aerr)
 		return
 	}
-	firstLine := func(s string) string {
-		s, _, _ = strings.Cut(s, "\n")
-		if strings.Contains(s, "No such file") || strings.Contains(s, "not found") {
-			return "not installed"
-		}
-		return s
-	}
-	active, enabled = firstLine(active), firstLine(enabled)
+	active, enabled = unitState(active), unitState(enabled)
 	if active != "active" || enabled != "enabled" {
 		r.add("zones", Warn, "ACL watcher %s: %s, %s; zone files the panel creates may stay unreadable by the agent. As root run: paneldns-agent fix-acls && systemctl enable --now %s", ACLPathUnit, active, enabled, ACLPathUnit)
 		return

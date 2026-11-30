@@ -1,0 +1,176 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/hostingsimple/paneldns-agent/internal/config"
+	"github.com/hostingsimple/paneldns-agent/internal/enrol"
+	"github.com/hostingsimple/paneldns-agent/internal/state"
+	"github.com/hostingsimple/paneldns-agent/internal/zonelist"
+)
+
+// Seams for tests: the list root makes from named.conf, and where the zone
+// list helper's drop-ins go.
+var (
+	buildZoneList      = enrol.ZoneList
+	zonesPathDropIn    = enrol.ZonesPathDropIn
+	zonesServiceDropIn = enrol.ZonesServiceDropIn
+)
+
+type exportOptions struct {
+	settle    time.Duration // wait before each pass (the path unit: let the panel finish)
+	maxPasses int
+	noUnits   bool // the helper's unit: never rewrite unit files, only report
+	noReload  bool // enrol: it reloads systemd itself
+	out       io.Writer
+	sleep     func(time.Duration)
+}
+
+// cmdExportZones is `paneldns-agent export-zones` (root; the zone list
+// helper's unit, enrol, the package's upgrade step; D-45): named.conf read
+// as root, the zone list written for the agent, which never reads
+// named.conf itself.
+func cmdExportZones(args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("export-zones", stderr)
+	configPath := fs.String("config", config.DefaultPath, "config file")
+	stateDir := fs.String("state-dir", config.StateDir, "state directory")
+	settle := fs.Duration("settle", 0, "wait this long before each pass, and pass again while the list keeps changing (the path unit)")
+	noUnits := fs.Bool("no-units", false, "don't rewrite the helper's drop-ins; report when they are out of date (the helper's unit)")
+	ifEnrolled := fs.Bool("if-enrolled", false, "do nothing, successfully, on a server that is not enrolled (the package's upgrade step)")
+	if fs.Parse(args) != nil {
+		return 2
+	}
+	if geteuid() != 0 {
+		fmt.Fprintln(stderr, "paneldns-agent export-zones must run as root (only root reads named.conf, which may hold keys)")
+		return 1
+	}
+	if *ifEnrolled {
+		if _, err := os.Stat(filepath.Join(*stateDir, state.IdentityFile)); err != nil {
+			return 0
+		}
+	}
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		fmt.Fprintln(stderr, "paneldns-agent export-zones:", err)
+		return 1
+	}
+	_, gid, err := lookupAgentIDs()
+	if err != nil {
+		fmt.Fprintln(stderr, "paneldns-agent export-zones:", err)
+		return 1
+	}
+	return runExportZones(cfg, *stateDir, gid, exportOptions{settle: *settle, maxPasses: 5, noUnits: *noUnits, out: stdout})
+}
+
+// runExportZones writes the zone list, passing again after a change while a
+// settle time is set (events that arrive while the helper's oneshot runs
+// merge into that run, so a change made meanwhile is caught by the next
+// pass), then keeps the path unit's watch list current.
+func runExportZones(cfg config.Config, stateDir string, gid int, o exportOptions) int {
+	if o.sleep == nil {
+		o.sleep = time.Sleep
+	}
+	if cfg.ZoneSource != config.SourceBIND {
+		// No named.conf to read: no list, and nothing to watch.
+		if err := zonelist.Remove(stateDir, rootUID); err != nil {
+			fmt.Fprintln(o.out, "export-zones: error:", err)
+			return 1
+		}
+		if !o.noUnits {
+			if _, err := syncZoneUnits(enrol.ZoneWatch{}, false, o); err != nil {
+				fmt.Fprintln(o.out, "export-zones: error:", err)
+				return 1
+			}
+		}
+		fmt.Fprintf(o.out, "export-zones: ZONE_SOURCE is %s; no zone list\n", cfg.ZoneSource)
+		return 0
+	}
+	var (
+		lst     *zonelist.List
+		written bool
+	)
+	for pass := 1; pass <= max(1, o.maxPasses); pass++ {
+		if o.settle > 0 {
+			o.sleep(o.settle)
+		}
+		lst = buildZoneList(cfg)
+		data, err := zonelist.Marshal(lst)
+		if err != nil {
+			lst = &zonelist.List{Format: zonelist.Format, ZonesFile: cfg.ZonesFile, Chroot: cfg.Chroot, View: cfg.View, Error: err.Error()}
+			if data, err = zonelist.Marshal(lst); err != nil {
+				fmt.Fprintln(o.out, "export-zones: error:", err)
+				return 1
+			}
+		}
+		changed, err := zonelist.Export(stateDir, data, gid, rootUID)
+		if err != nil {
+			fmt.Fprintln(o.out, "export-zones: error:", err)
+			return 1
+		}
+		written = written || changed
+		if !changed || o.settle == 0 {
+			break
+		}
+	}
+	what := "unchanged"
+	if written {
+		what = "written"
+	}
+	if lst.Error != "" {
+		// The agent refuses the listing while this stands (D-14), as it
+		// refused a named.conf it couldn't parse itself.
+		fmt.Fprintf(o.out, "export-zones: error: %s; the zone list says so (%s) and the agent reports nothing until it is fixed\n", lst.Error, what)
+		return 1
+	}
+	view := ""
+	if lst.ViewUsed != "" {
+		view = ", view " + lst.ViewUsed
+	}
+	fmt.Fprintf(o.out, "export-zones: %d zones%s from %s; list %s\n", len(lst.Zones), view, cfg.ZonesFile, what)
+
+	w := enrol.PlanZoneWatch(lst)
+	for _, r := range w.Rejected {
+		fmt.Fprintf(o.out, "export-zones: warning: %s is not watched (characters a unit file can't hold); the timer still refreshes the list\n", r)
+	}
+	if o.noUnits {
+		if stale := staleDropIns(zoneDropIns(w)); len(stale) > 0 {
+			fmt.Fprintf(o.out, "export-zones: warning: %s out of date (named.conf's includes changed); run paneldns-agent export-zones as root to update it\n", strings.Join(stale, ", "))
+		}
+		return 0
+	}
+	if _, err := syncZoneUnits(w, !o.noReload, o); err != nil {
+		fmt.Fprintln(o.out, "export-zones: error:", err)
+		return 1
+	}
+	return 0
+}
+
+// zoneDropIns maps the helper's drop-ins (at their seam paths) to their
+// text ("" = remove).
+func zoneDropIns(w enrol.ZoneWatch) map[string]string {
+	if len(w.Watch) == 0 {
+		return map[string]string{zonesPathDropIn: "", zonesServiceDropIn: ""}
+	}
+	return map[string]string{zonesPathDropIn: w.PathDropIn(), zonesServiceDropIn: w.ServiceDropIn()}
+}
+
+// syncZoneUnits writes the zone list helper's drop-ins where they changed
+// and, with reload, reloads systemd and restarts the path unit if it runs.
+func syncZoneUnits(w enrol.ZoneWatch, reload bool, o exportOptions) (bool, error) {
+	changed, err := syncAgentUnits(zoneDropIns(w), o.out)
+	if err != nil || !changed || !reload || !unitsSupported {
+		return changed, err
+	}
+	// Not fatal: the list is written, and the timer refreshes it.
+	if b, err := runSystemctl("daemon-reload"); err != nil {
+		fmt.Fprintf(o.out, "warning: systemctl daemon-reload: %v: %s\n", err, strings.TrimSpace(string(b)))
+	} else if b, err := runSystemctl("try-restart", enrol.ZonesPathUnit); err != nil {
+		fmt.Fprintf(o.out, "warning: systemctl try-restart %s: %v: %s\n", enrol.ZonesPathUnit, err, strings.TrimSpace(string(b)))
+	}
+	return true, nil
+}
