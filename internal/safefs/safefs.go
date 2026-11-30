@@ -16,7 +16,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // ErrUnsupported is returned off Linux.
@@ -121,8 +124,13 @@ func ChownFiles(dir *Dir, names []string, uid, gid int, accept func(Info) bool) 
 // Ensure makes sure parent/name is a real directory (never a link) with
 // the given owner and mode, creating it when missing. A link, or anything
 // else that is not a directory, at the name is removed first: parent is a
-// directory another user controls, so whatever is there is theirs. The
-// owner and mode are set on the opened directory's descriptor.
+// directory another user controls, so whatever is there is theirs. So is a
+// directory there that uid doesn't own (uid -1: any owner is kept): it is
+// moved aside, with whatever its maker put in it, and a new one made, so
+// nothing planted inside it ends up in a directory that becomes uid's (a
+// directory as a temporary name that blocks a helper, a link). A directory
+// made here must still be one uid or this process owns when it is opened.
+// The owner and mode are set on the opened directory's descriptor.
 func Ensure(parent *Dir, name string, mode fs.FileMode, uid, gid int) error {
 	d, err := parent.OpenDir(name)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -131,12 +139,34 @@ func Ensure(parent *Dir, name string, mode fs.FileMode, uid, gid int) error {
 		}
 		err = fs.ErrNotExist
 	}
+	if err == nil && uid >= 0 {
+		fi, ierr := d.Info()
+		if ierr != nil {
+			d.Close()
+			return ierr
+		}
+		if fi.UID != uid {
+			d.Close()
+			aside := name + ".replaced-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+			if rerr := parent.Rename(name, aside); rerr != nil {
+				return fmt.Errorf("%s/%s is owned by uid %d and can't be moved aside: %w", parent.Name(), name, fi.UID, rerr)
+			}
+			err = fs.ErrNotExist
+		}
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		if err := parent.Mkdir(name, mode); err != nil && !errors.Is(err, fs.ErrExist) {
 			return err
 		}
 		if d, err = parent.OpenDir(name); err != nil {
 			return err
+		}
+		if fi, ierr := d.Info(); ierr != nil || (uid >= 0 && fi.UID != uid && fi.UID != os.Geteuid()) {
+			d.Close()
+			if ierr != nil {
+				return ierr
+			}
+			return fmt.Errorf("%s/%s was replaced while it was being made", parent.Name(), name)
 		}
 	}
 	defer d.Close()
