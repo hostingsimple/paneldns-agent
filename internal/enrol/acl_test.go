@@ -585,3 +585,28 @@ zone "a.example" { type master; file "a.example.db"; };`,
 		})
 	}
 }
+
+// D-47: CyberPanel's owner file is the root helper's export in the agent's
+// state directory, which the agent reads through its group: the plan grants
+// nothing there, and nothing above it to traverse (D-42).
+func TestPlanACLsSkipsOwnerExport(t *testing.T) {
+	withRoot(t, map[string]string{
+		"/etc/named.conf":                             `options { directory "/var/named"; }; zone "example.com" { type master; file "example.com.db"; };`,
+		"/var/named/example.com.db":                   "",
+		"/var/lib/paneldns-agent/owners/domainowners": "",
+	})
+	cfg := config.Defaults()
+	cfg.ZonesFile = "/etc/named.conf"
+	cfg.OwnersFile = "/var/lib/paneldns-agent/owners/domainowners"
+	p, err := PlanACLs(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range p.Commands() {
+		for _, a := range c {
+			if strings.HasPrefix(a, config.StateDir) {
+				t.Fatalf("ACL command on the state directory: %q", c)
+			}
+		}
+	}
+}

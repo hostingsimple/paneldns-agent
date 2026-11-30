@@ -114,7 +114,9 @@ including the canonical zone text and content hash, in [`docs/PROTOCOL.md`](docs
   only, no network and no `AF_UNIX`, and writes only to the planned paths; see
   [`packaging/systemd/paneldns-agent-acl.service`](packaging/systemd/paneldns-agent-acl.service).
 - The optional root helpers are as narrow: `export-accounts` (`ACCOUNT_EMAILS=yes`) has
-  `CAP_DAC_READ_SEARCH` only and no network; `apply-writebacks` (cPanel, `WRITEBACK=yes`) runs
+  `CAP_DAC_READ_SEARCH` only and no network; `export-owners` (CyberPanel) has
+  `CAP_DAC_READ_SEARCH` only, no network and `/root` read-only, and runs one read-only query with
+  the `mysql` client and root's own option file, never handling a password (D-47); `apply-writebacks` (cPanel, `WRITEBACK=yes`) runs
   `whmapi1` with every value percent-encoded, on a read-only system but for the agent's spool,
   with `CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH` only, and has the zone it checks read by the
   agent user in the agent's own sandbox, never as root
@@ -126,7 +128,11 @@ including the canonical zone text and content hash, in [`docs/PROTOCOL.md`](docs
 
 The agent reports, per zone, the hosting account that owns it, read from the panel's own owner
 file (never its API): cPanel `/etc/userdomains` (or `/etc/userdatadomains`), DirectAdmin
-`/etc/virtual/domainowners`. Other panels send no owner in this version.
+`/etc/virtual/domainowners`. CyberPanel keeps no owner file: a root helper,
+`paneldns-agent export-owners` (`paneldns-agent-owners.timer`, every five minutes), reads the
+owners from its database with root's own MySQL access and writes them as one,
+`/var/lib/paneldns-agent/owners/domainowners` (docs/DECISIONS.md D-47). Other panels send no
+owner in this version.
 
 ## Configuration
 
@@ -189,7 +195,7 @@ the agent.
 | `internal/protocol/` | Ingest API: wire types, Ed25519 request signing, HTTPS client |
 | `internal/enrol/` | `enrol`: detection, key generation, enrolment, read ACLs, the zone list helper's watch list |
 | `internal/host/` | Host name, OS, panel and public addresses |
-| `internal/owners/` | Panel owner files |
+| `internal/owners/` | Panel owner files; CyberPanel's owners from its database and their export (D-47) |
 | `internal/check/` | `--check` |
 | `internal/fixtures/` | Checks and regenerates the shared fixtures in `testdata/` |
 | `internal/version/` | Version string, set at build time |

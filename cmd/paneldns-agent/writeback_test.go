@@ -142,8 +142,8 @@ func TestAccountsDirAgrees(t *testing.T) {
 		t.Error("accounts unit: StateDirectory= set")
 	}
 	agent := unitSettings(t, "paneldns-agent.service")
-	if got := agent["ReadOnlyPaths"]; len(got) != 2 || got[0] != "-"+dir {
-		t.Errorf("agent unit: ReadOnlyPaths=%q, want -%s and the zone list's", got, dir)
+	if got := agent["ReadOnlyPaths"]; len(got) != 3 || got[0] != "-"+dir {
+		t.Errorf("agent unit: ReadOnlyPaths=%q, want -%s, the zone list's and the owner export's", got, dir)
 	}
 	read := func(name string) string {
 		b, err := os.ReadFile(filepath.Join("..", "..", name))

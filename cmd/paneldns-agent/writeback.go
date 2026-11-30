@@ -121,13 +121,16 @@ func findZone(ctx context.Context, src source.Source, zone string) (source.ZoneR
 }
 
 // writebackApplier picks how edits are made here: cPanel through the root
-// helper's whmapi1, a PowerDNS API source directly, anything else refused.
+// helper's whmapi1, CyberPanel through the PowerDNS API it reads zones
+// from (D-47: its owners come from the owner export), anything else
+// refused as unsupported. A PowerDNS server without a panel has no owners
+// to check an edit against, so it answers unsupported too.
 func (a *agent) writebackApplier() writeback.Applier {
 	panel := panelName()
 	switch {
 	case panel == host.PanelCPanel:
 		return writeback.SpoolApplier{StateDir: a.stateDir}
-	case a.cfg.ZoneSource == config.SourcePowerDNSAPI:
+	case panel == host.PanelCyberPanel && a.cfg.ZoneSource == config.SourcePowerDNSAPI:
 		pdns, ok := a.src.(*source.PowerDNS)
 		if !ok {
 			return writeback.Unsupported{Panel: panel}
@@ -140,6 +143,13 @@ func (a *agent) writebackApplier() writeback.Applier {
 					return err
 				}
 				return pdns.ReplaceRRSet(ctx, ref, owner, typ, ttl, rdata)
+			},
+			Change: func(ctx context.Context, zone, owner, typ string, ttl int, remove, add []string) error {
+				ref, err := findZone(ctx, a.src, zone)
+				if err != nil {
+					return err
+				}
+				return pdns.ChangeRecords(ctx, ref, owner, typ, ttl, remove, add)
 			},
 		}
 	}

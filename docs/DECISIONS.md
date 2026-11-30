@@ -699,7 +699,9 @@ on the server and already trusted with every zone.
   `conflict` when the set changed.
 - **What is served comes from the push.** The panel rewrites its zone; the agent's normal change
   detection pushes it.
-- **Per panel.** A PowerDNS API source (plain PowerDNS, CyberPanel): one RRset `REPLACE` through
+- **Per panel.** (D-47: CyberPanel only, with its owners from a root helper's export, and one
+  record at a time where PowerDNS allows; a PowerDNS server without a panel answers
+  `unsupported`.) A PowerDNS API source (plain PowerDNS, CyberPanel): one RRset `REPLACE` through
   the loopback API the agent already reads with its key, as the agent user. cPanel: WHM API 1's
   `addzonerecord` / `editzonerecord` / `removezonerecord` (line from `dumpzone`), which need
   root. The agent stays non-root (D-30): it spools the checked edit to
@@ -1767,3 +1769,112 @@ times HestiaCP's measured gap, and `ZONE_SETTLE` can be raised. A zone changed c
 (dynamic updates every few seconds) is read only in a quiet moment and is reported after five
 minutes. PowerDNS zones edited without a serial change reach PanelDNS within the re-read period
 (3 minutes by default, longer on servers with more than 1,800 zones), not at once.
+
+## D-47 CyberPanel's domain owners from its database; portal edits there (D-20, D-36, D-41, D-42)
+
+**Question** (owner, 2026-11-30). Make portal edits work on CyberPanel. D-36 had them answer
+`unsupported` on panels without an owner file, and CyberPanel has none: which account owns a
+domain is only in its MySQL database. The PowerDNS applier also re-stored a record set's other
+TXT records with quotes where CyberPanel had stored them without.
+
+**Decision.**
+
+- **Where the owners come from.** CyberPanel 3.0 (build 10, AlmaLinux 9, measured) records an
+  account per DNS zone (PowerDNS's `domains` table, with CyberPanel's `admin_id`, set when the zone
+  is made for a website or child domain), per website (`websiteFunctions_websites.admin_id`) and
+  per child domain (through its website). Its `cyberpanel` CLI was considered first: it is
+  documented and cheap (`listWebsitesJson`, 0.6 s), but lists websites only, not child domains or
+  the zones made for them, and it runs CyberPanel's Python from `/usr/local/CyberCP`, whose
+  site-packages the `cyberpanel` user owns. The helper instead runs the server's own
+  `mysql`/`mariadb` client (found in the system directories, root-owned, D-31) as root with
+  root's option file (`/root/.my.cnf`, which CyberPanel's installer writes; `HOME=/root`, nothing
+  else from the environment), so it never reads, passes or stores a password, and asks one
+  read-only transaction (`owners.CyberPanelQuery`) for zone, website and child-domain owners. A
+  website's owner wins over its child domain's, which wins over the zone's `admin_id`: CyberPanel's
+  "modify website" changes the website's owner but not its zone's. Rows whose domain or user the
+  agent can't pass on are skipped and counted; any other output is refused, as is more than
+  1,000,000 domains or 64 MB.
+- **The export.** `paneldns-agent export-owners` (root; refused otherwise) writes the result as
+  an ordinary owner file ("domain: user", sorted, a header line) to
+  `/var/lib/paneldns-agent/owners/domainowners`, the pattern of the zone list (D-45) and the
+  account email export (D-41, D-42): `owners/` is `root:paneldns-agent` 0750, made by the package
+  (`prepare-state`, an nfpm directory entry), opened without following a link and checked on its
+  descriptor (root's, writable by nobody else); the file 0640, written as a new file (`O_EXCL`,
+  exact mode, no inherited ACL), its group set on its descriptor, renamed into place, and only
+  when its bytes change. On any other panel the helper removes the export. Its unit,
+  `paneldns-agent-owners.service`, started every five minutes by `paneldns-agent-owners.timer` and
+  once by enrol: `CAP_DAC_READ_SEARCH` only, `Group=paneldns-agent`, `ProtectSystem=strict` with
+  only `-/var/lib/paneldns-agent/owners` writable, `ProtectHome=read-only` (root's option file),
+  `PrivateNetwork=yes` and `RestrictAddressFamilies=AF_UNIX` (the client reaches MySQL by its
+  socket only), and the usual kernel and system call filters. The agent's unit has `owners/`
+  read-only. Not `StateDirectory=` (D-42).
+- **How the agent uses it.** Enrol on CyberPanel writes `OWNERS_FILE=` that path (owners.Detect),
+  runs the helper before the self-check and enables the timer (`--no-start` prints the command).
+  The agent reads it like any owner file: zones are pushed with their owner, and a portal edit's
+  owner is checked against it (D-36). The ACL plan never grants anything in the state directory,
+  so the export is read through its group, never through an ACL root set there.
+- **Which servers make portal edits through the PowerDNS API.** CyberPanel only. A PowerDNS
+  server without a panel has no owners to check an edit against, and answers `unsupported`, as
+  Plesk, HestiaCP, ISPConfig, Virtualmin, DirectAdmin and plain BIND do (D-36).
+- **One record at a time.** The applier removes and adds only the edit's own records with the
+  API's PRUNE and EXTEND changetypes (one PATCH, PRUNE first, each with the set's TTL, which both
+  need: PowerDNS 5.0.7 refused a PRUNE without one, HTTP 422), so the set's other records keep the
+  content CyberPanel stored, unquoted TXT included. The API documents them as added in 4.9.12 and
+  5.0.2 ([zone.html](https://doc.powerdns.com/authoritative/http-api/zone.html)); the server's
+  version (`GET /servers/localhost`) is asked once, and an older server gets the REPLACE of the
+  whole set as before. *Measured on PowerDNS 5.0.7*: a PRUNE of a TXT that CyberPanel stored
+  without quotes, sent with the quoted content, answers 204 and removes nothing. So the applier
+  reads the zone again after the change, and when the set isn't the expected one (or the change
+  failed) writes the whole set with REPLACE. A TTL change of a set that keeps other records is a
+  REPLACE as well: an RRset has one TTL (RFC 2181 5.2), and EXTEND sets it only on the new record
+  (measured: 300 and 3600 side by side).
+
+*Measured on the CyberPanel lab box* (2026-11-30; a test user, a website `example.net` and a
+child domain `example.org` made with the CLI, the PowerDNS API on for the test only): the export
+listed `example.net` and `example.org` under the test user and CyberPanel's own zones under
+`admin`, written by the helper in its unit's sandbox (`systemd-run` with the unit's settings),
+readable but not writable by the agent user. The agent's write-back path
+(`cmd/paneldns-agent/writeback_lab_test.go`: the agent's own applier, zone read and owner file,
+an in-memory PanelDNS) answered an edit for another account `not_owner`, and adding, changing and
+deleting a TXT at the apex and an A record `applied`; the apex's CyberPanel SPF record stayed
+unquoted in the database throughout, `dig @127.0.0.1` served the new records once PowerDNS's
+packet cache had expired (about 20 s), and changing CyberPanel's own `_dmarc` TXT (stored without
+quotes) fell back to the REPLACE and stored it quoted. A record added with
+`cyberpanel createDNSRecord` left `serial` and `edited_serial` at 1 (D-46).
+
+**Found, not fixed: edited sets drop out of CyberPanel's DNS editor.** CyberPanel lists a zone's
+records by its own column, `records.domainOwner_id`, which it sets on the rows it writes. Any
+PowerDNS API change of a record set (REPLACE, PRUNE or EXTEND) rewrites all of that set's rows,
+and the new rows have `domainOwner_id` NULL (measured: the apex A and SPF records, untouched
+siblings of an EXTEND, and the replaced `_dmarc`). They are served and synced, but CyberPanel's
+DNS editor and `cyberpanel listDNSJson` no longer show them, so the client can't change them
+there. CyberPanel's website deletion still removed them (nothing was left in `records`). Two ways
+out, for the owner to choose: the root owners helper also sets `domainOwner_id = domain_id` on
+rows whose zone exists and whose `domainOwner_id` is NULL (a write into CyberPanel's database by
+root, after each edit or every five minutes), or edits go through CyberPanel's own
+`createDNSRecord` and `deleteDNSRecord` (CLI, as root, from a spool like cPanel's, D-36), which
+store the rows as CyberPanel does. Until then INSTALL says so next to `WRITEBACK=yes`.
+
+**Tests.** `internal/owners`: the query's output parsed with the website > child domain > zone
+precedence, case and trailing dots, bad names and users skipped, other output refused, the result
+read back by the owner file parser; Detect gives the export on CyberPanel. Linux: modes under
+`UMask=0077`, an unchanged export not rewritten, the agent reads it through `owners.File`,
+`RemoveExport`, an `owners/` the agent user owns, writable by others, a file or a link refused and
+the link's target untouched, a link at the file replaced. `cmd`: `export-owners` writes the owners
+from a fake database answer, keeps the last export when the query fails, removes it on another
+panel without asking a database, refuses non-root; the unit, timer, package entries and preremove
+agree; CyberPanel gets the PowerDNS applier, PowerDNS without a panel and HestiaCP `unsupported`,
+cPanel the spool. `internal/writeback`: an add is an EXTEND alone, an edit and a delete PRUNE and
+EXTEND alone with the set's TTL, a PRUNE that matched nothing (as measured) and a failed change
+fall back to a REPLACE, a TTL change with other records is a REPLACE; `ChangeRecords` sends PRUNE
+then EXTEND with the TTL, and nothing to a server older than 4.9.12 or 5.0.2. `internal/enrol`: the
+ACL plan grants nothing in the state directory for the export. CI: `test-service.sh` starts the
+helper's unit (not a CyberPanel server: it removes the export and says so).
+
+**Residual risk.** The helper runs as root with root's MySQL access, which can write anything in
+CyberPanel's database; what it runs is fixed (one read-only transaction, by argument vector) and
+it has no network and no capability but `CAP_DAC_READ_SEARCH`. The owner file the agent checks
+edits against is root's, so the agent user can't change who owns a zone; a compromised agent can
+still make edits within the caps on CyberPanel through the API key it already holds (D-36). Owners
+lag CyberPanel by up to five minutes: an edit for a website moved to another account in that time
+is checked against the old owner.

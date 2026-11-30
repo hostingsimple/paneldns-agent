@@ -6,6 +6,7 @@ import (
 
 	"github.com/hostingsimple/paneldns-agent/internal/accounts"
 	"github.com/hostingsimple/paneldns-agent/internal/config"
+	"github.com/hostingsimple/paneldns-agent/internal/owners"
 	"github.com/hostingsimple/paneldns-agent/internal/safefs"
 	"github.com/hostingsimple/paneldns-agent/internal/zonelist"
 )
@@ -50,10 +51,10 @@ func cmdPrepareState(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "paneldns-agent prepare-state:", err)
 		return 1
 	}
-	// The accounts helper's directory (D-41) and the zone list helper's
-	// (D-45): both root:paneldns-agent 0750, written by root, read by the
-	// agent user.
-	for _, sub := range []string{accounts.Dir, zonelist.Dir} {
+	// The accounts helper's directory (D-41), the zone list helper's (D-45)
+	// and the owner export's (D-47): all root:paneldns-agent 0750, written
+	// by root, read by the agent user.
+	for _, sub := range []string{accounts.Dir, zonelist.Dir, owners.ExportDir} {
 		if err := safefs.Ensure(d, sub, accounts.DirMode, rootUID, gid); err != nil {
 			fmt.Fprintln(stderr, "paneldns-agent prepare-state:", err)
 			return 1

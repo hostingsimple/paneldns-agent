@@ -11,6 +11,7 @@ import (
 
 	"github.com/hostingsimple/paneldns-agent/internal/config"
 	"github.com/hostingsimple/paneldns-agent/internal/enrol"
+	"github.com/hostingsimple/paneldns-agent/internal/host"
 )
 
 // DropInPath is the unit drop-in enrol writes when the agent needs an
@@ -81,6 +82,13 @@ func afterEnrol(o afterOptions) func(context.Context, config.Config, enrol.Detec
 				return errors.New("writing the zone list failed; see the error above")
 			}
 		}
+		// CyberPanel keeps no owner file: root writes one from its database
+		// (D-47) before the self-check reads it. Not fatal: zones are synced
+		// without owners until the timer's next run succeeds.
+		cyberPanel := panelName() == host.PanelCyberPanel
+		if cyberPanel && runExportOwners(o.stateDir, o.out, o.out) != 0 {
+			fmt.Fprintln(o.out, "warning: CyberPanel's domain owners could not be read; zones are sent without an owner until paneldns-agent-owners.timer succeeds")
+		}
 		// The root ACL watcher's drop-ins: written even with --no-acl or
 		// --no-start, so enabling it later needs only systemctl.
 		watch := enrol.PlanWatch(plan)
@@ -105,6 +113,15 @@ func afterEnrol(o afterOptions) func(context.Context, config.Config, enrol.Detec
 				fmt.Fprintln(o.out, "warning:", err)
 			} else {
 				fmt.Fprintf(o.out, "ACL watcher %s enabled: it restores the agent's read access when the panel writes zone files\n", enrol.ACLPathUnit)
+			}
+		}
+		if cyberPanel && o.noStart {
+			fmt.Fprintf(o.out, "--no-start: the owner helper is not enabled; enable it with: systemctl enable --now %s\n", ownersTimerUnit)
+		} else if cyberPanel {
+			if err := systemctl(o.out, "enable", "--now", ownersTimerUnit); err != nil {
+				fmt.Fprintln(o.out, "warning:", err)
+			} else {
+				fmt.Fprintf(o.out, "Owner helper %s enabled: root re-reads CyberPanel's domain owners every five minutes\n", ownersTimerUnit)
 			}
 		}
 		if bind && o.noStart {

@@ -2,7 +2,8 @@
 // hosting account that owns it (spec 7.3): cPanel's /etc/userdomains and
 // DirectAdmin's /etc/virtual/domainowners, both "domain: user" per line.
 // cPanel's /etc/userdatadomains ("domain: user==owner==type==...") is
-// accepted too. Nothing is ever read from a panel API.
+// accepted too. Nothing is ever read from a panel API. CyberPanel has no
+// owner file: a root helper writes one from its database (cyberpanel.go).
 package owners
 
 import (
@@ -139,7 +140,9 @@ func (f *File) Stats() (Stats, error) {
 	return f.stats, f.err
 }
 
-// Detect returns the owner file for a panel, if it exists.
+// Detect returns the owner file for a panel, if it exists. On CyberPanel it
+// is the root helper's export (D-47), which enrol writes after detecting,
+// so it is returned whether or not it is there yet.
 func Detect(panel string, root string) string {
 	var p string
 	switch panel {
@@ -147,6 +150,8 @@ func Detect(panel string, root string) string {
 		p = CPanel
 	case "directadmin":
 		p = DirectAdmin
+	case "cyberpanel":
+		return CyberPanelExport
 	default:
 		return ""
 	}

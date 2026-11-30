@@ -237,7 +237,7 @@ func TestZoneListUnitsAgree(t *testing.T) {
 		t.Errorf("zones timer %v", timer)
 	}
 	agent := unitSettings(t, "paneldns-agent.service")
-	if got := agent["ReadOnlyPaths"]; !reflect.DeepEqual(got, []string{"-" + config.StateDir + "/accounts", "-" + dir}) {
+	if got := agent["ReadOnlyPaths"]; !reflect.DeepEqual(got, []string{"-" + config.StateDir + "/accounts", "-" + dir, "-" + config.StateDir + "/owners"}) {
 		t.Errorf("agent unit: ReadOnlyPaths=%q", got)
 	}
 	read := func(name string) string {

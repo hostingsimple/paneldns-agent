@@ -1,0 +1,64 @@
+# paneldns-agent-owners.service: CyberPanel's domain owners for the agent
+# (docs/DECISIONS.md D-47). Started by paneldns-agent-owners.timer, and once
+# by enrol.
+#
+# Runs `paneldns-agent export-owners` as root. CyberPanel keeps no owner
+# file: which account owns a domain is in its MySQL database. The helper asks
+# it with the server's own mysql/mariadb client and root's option file
+# (/root/.my.cnf, written by CyberPanel's installer), so it never handles a
+# password, and writes only "domain: user" lines to
+# /var/lib/paneldns-agent/owners/domainowners, which the agent reads as its
+# owner file (OWNERS_FILE). On any other panel it removes the export.
+#
+# The export has a directory of its own, root:paneldns-agent 0750, the file
+# root:paneldns-agent 0640: this helper writes it, the agent user reads it
+# and can't change it (D-42, as the account email export, D-41).
+
+[Unit]
+Description=PanelDNS agent: read CyberPanel's domain owners
+Documentation=https://github.com/hostingsimple/paneldns-agent/blob/main/docs/INSTALL.md
+After=mariadb.service mysqld.service mysql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/paneldns-agent export-owners
+TimeoutStartSec=5min
+User=root
+# The agent's group: what the helper creates gets it, so the agent user can
+# read the export with no CAP_CHOWN here.
+Group=paneldns-agent
+# CAP_DAC_READ_SEARCH searches the agent's 0700 state directory to reach
+# owners/. root's option file is root's own; MySQL's socket is open to all.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+AmbientCapabilities=
+NoNewPrivileges=yes
+UMask=0077
+# The directory is made by the package (paneldns-agent prepare-state); not
+# StateDirectory= (D-42). "-": a missing directory leaves the helper a
+# read-only filesystem, and export-owners says so.
+ProtectSystem=strict
+ReadWritePaths=-/var/lib/paneldns-agent/owners
+# root's option file is in /root: read-only, nothing else there is written.
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+# The client talks to MySQL over its local socket only: no network.
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryMax=256M
+Nice=10

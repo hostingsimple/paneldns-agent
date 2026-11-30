@@ -4,8 +4,8 @@
 # read entries granted by `paneldns-agent enrol`) and connects out to
 # PanelDNS over HTTPS. It never reads named.conf, which may hold keys: root
 # writes the zone list it reads (paneldns-agent-zones.service, D-45). It
-# writes only to /var/lib/paneldns-agent (but not its accounts/ and
-# zonelist/ directories, the root helpers'), opens no listening socket, and
+# writes only to /var/lib/paneldns-agent (but not its accounts/, zonelist/
+# and owners/ directories, the root helpers'), opens no listening socket, and
 # runs with no capabilities.
 #
 # Local additions (written by enrol, `paneldns-agent update-units` and
@@ -45,12 +45,13 @@ PrivateDevices=yes
 ReadWritePaths=/var/lib/paneldns-agent
 StateDirectory=paneldns-agent
 StateDirectoryMode=0700
-# The accounts helper's export (D-41) and the zone list (D-45): the agent
-# reads them and never writes them. Root's 0750 already; read-only here as
+# The accounts helper's export (D-41), the zone list (D-45) and CyberPanel's
+# owner export (D-47): the agent reads them and never writes them. Root's 0750 already; read-only here as
 # well, so the agent can't rename the directories away either. "-": absent
 # on a tarball install until the helpers first run.
 ReadOnlyPaths=-/var/lib/paneldns-agent/accounts
 ReadOnlyPaths=-/var/lib/paneldns-agent/zonelist
+ReadOnlyPaths=-/var/lib/paneldns-agent/owners
 # Defence in depth on top of the ACLs: key material the agent must never
 # read. A leading "-" ignores paths that don't exist on this server.
 InaccessiblePaths=-/etc/rndc.key -/etc/bind/rndc.key -/etc/named/rndc.key -/etc/rndc.conf -/etc/bind/rndc.conf

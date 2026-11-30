@@ -148,6 +148,27 @@ HTTP 500), the agent reads that zone by AXFR from `127.0.0.1` instead. PowerDNS 
 loopback by default; keep `allow-axfr-ips` including `127.0.0.1` if you change it, and keep `dig`
 installed (`bind-utils` or `dnsutils`).
 
+CyberPanel changes records without changing the zone's serial, so the agent reads every zone
+again every `PDNS_REREAD` seconds (default 180) as well as on a serial change (docs/DECISIONS.md
+D-46); nothing is sent when nothing changed.
+
+**Owners on CyberPanel** (D-47). CyberPanel keeps no owner file. Enrol sets
+`OWNERS_FILE=/var/lib/paneldns-agent/owners/domainowners`, runs the root helper
+`paneldns-agent export-owners` once and enables `paneldns-agent-owners.timer`, which runs it every
+five minutes. The helper asks CyberPanel's database, read-only, which account owns each zone,
+website and child domain, with the `mysql` client and root's own option file `/root/.my.cnf`
+(CyberPanel's installer writes it; the helper never sees a password), and writes only
+"domain: user" lines, which the agent reads. Check it with
+`sudo systemctl start paneldns-agent-owners.service` and
+`sudo cat /var/lib/paneldns-agent/owners/domainowners`. A server enrolled with an earlier version:
+
+```sh
+sudo paneldns-agent export-owners
+sudo sed -i 's#^OWNERS_FILE=.*#OWNERS_FILE=/var/lib/paneldns-agent/owners/domainowners#' /etc/paneldns-agent.conf
+sudo systemctl enable --now paneldns-agent-owners.timer
+sudo systemctl restart paneldns-agent
+```
+
 ## Plesk servers
 
 Plesk runs named chrooted in `/var/named/run-root` (`/etc/named.conf` is a link into it) and
@@ -298,7 +319,8 @@ one within the hour. Nothing else to do. On a tarball install, make the director
 (`sudo paneldns-agent prepare-state`, which also replaces anything else at that name; the helper's
 unit no longer makes it, D-42) and remove the old file.
 
-**Portal edits** (cPanel, and PowerDNS servers such as CyberPanel): a client's edit in the
+**Portal edits** (cPanel and CyberPanel; other panels and PowerDNS without a panel answer
+"unsupported"): a client's edit in the
 PanelDNS portal is made in the panel by this agent, then synced as usual. Only A, AAAA, CNAME, MX,
 TXT, SRV and CAA records; never SOA or NS; never over a change made in the panel since.
 
@@ -310,8 +332,16 @@ sudo systemctl restart paneldns-agent
 
 On cPanel the helper reads the zone with the agent user's access (docs/DECISIONS.md D-44), and
 cPanel writes a zone file anew, without the agent's ACL, on every edit, so the ACL watcher must be
-on (`systemctl is-enabled paneldns-agent-acl.path`; enrol turns it on). On a PowerDNS server the
-agent makes the edit itself through the local API; the path unit isn't needed. Each edit is logged (`journalctl -u paneldns-agent`, and `-u paneldns-agent-writeback` on
+on (`systemctl is-enabled paneldns-agent-acl.path`; enrol turns it on). On CyberPanel the agent
+makes the edit itself through the local PowerDNS API, checking the owner against the owner helper's
+export (above); the path unit isn't needed. It removes and adds only the edited record where
+PowerDNS allows it (4.9.12 or 5.0.2 and later), so the set's other records keep the form
+CyberPanel stored; editing a TXT record CyberPanel stored without quotes, or changing a set's TTL,
+writes the whole set, in PowerDNS's form (TXT with quotes). **Known limitation:** a record set
+changed through the PowerDNS API (by the agent, or anything else) drops out of CyberPanel's own
+DNS editor: CyberPanel lists only rows carrying its own owner column, which the API doesn't set.
+The records are served and synced as usual; change or remove them from the PanelDNS portal
+(D-47). Each edit is logged (`journalctl -u paneldns-agent`, and `-u paneldns-agent-writeback` on
 cPanel). To stop: set the line back to `no`, disable the units, restart the agent.
 
 ## Withdrawn versions

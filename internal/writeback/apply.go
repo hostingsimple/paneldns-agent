@@ -95,12 +95,24 @@ func indexOf(s []string, v string) int {
 	return -1
 }
 
-// PowerDNSApplier writes through the local PowerDNS API (plain PowerDNS,
-// CyberPanel): one RRset REPLACE with the set after the edit. It runs as
-// the agent user, with the API key the agent already reads zones with.
+// PowerDNSApplier writes through the local PowerDNS API (CyberPanel, D-36,
+// D-47). It runs as the agent user, with the API key the agent already
+// reads zones with.
+//
+// With Change it removes and adds only the edit's own records, so the
+// record set's other records stay exactly as the panel stored them
+// (CyberPanel stores TXT without quotes; a REPLACE writes every record of
+// the set back in PowerDNS's own form, with quotes). PowerDNS answers a
+// PRUNE that matched nothing as a success (measured on PowerDNS 5.0.7, for
+// a TXT CyberPanel stored without quotes), so the zone is read again after
+// the change and anything but the expected set is put right with a REPLACE
+// of the whole set. A TTL change of a set that keeps other records is a
+// REPLACE too: an RRset has one TTL (RFC 2181 5.2), and EXTEND gives only
+// the new record its TTL. Without Change every edit is a REPLACE.
 type PowerDNSApplier struct {
 	Read    func(ctx context.Context, zone string) (*zonefile.Canonical, error)
 	Replace func(ctx context.Context, zone, owner, typ string, ttl int, rdata []string) error
+	Change  func(ctx context.Context, zone, owner, typ string, ttl int, remove, add []string) error
 }
 
 // Apply implements Applier.
@@ -114,7 +126,52 @@ func (a PowerDNSApplier) Apply(ctx context.Context, w protocol.Writeback) (bool,
 		return false, err
 	}
 	owner, _ := Owner(w.Name, w.Zone)
-	return false, a.Replace(ctx, w.Zone, owner, strings.ToUpper(w.Type), ttl, set)
+	typ := strings.ToUpper(w.Type)
+	if a.Change != nil {
+		cur, curTTL := currentSet(c, owner, typ)
+		remove, add := setDiff(cur, set), setDiff(set, cur)
+		kept := len(cur) - len(remove)
+		chTTL := ttl
+		if len(add) == 0 && len(cur) > 0 {
+			chTTL = curTTL // a removal leaves the set's TTL as it is
+		}
+		if (len(remove) > 0 || len(add) > 0) && (kept == 0 || chTTL == curTTL || len(cur) == 0) {
+			if a.Change(ctx, w.Zone, owner, typ, chTTL, remove, add) == nil {
+				if after, err := a.Read(ctx, w.Zone); err == nil {
+					got, gotTTL := currentSet(after, owner, typ)
+					if len(setDiff(got, set)) == 0 && len(setDiff(set, got)) == 0 && (len(set) == 0 || gotTTL == ttl) {
+						return false, nil
+					}
+				}
+			}
+			// The change failed, matched nothing, or the set isn't the
+			// expected one: the whole set is written.
+		}
+	}
+	return false, a.Replace(ctx, w.Zone, owner, typ, ttl, set)
+}
+
+// currentSet is the canonical rdata of owner's typ records in c, and their TTL.
+func currentSet(c *zonefile.Canonical, owner, typ string) (rdata []string, ttl int) {
+	for _, l := range c.Lines {
+		f := strings.SplitN(l, " ", 5)
+		if len(f) >= 4 && f[0] == owner && f[3] == typ {
+			rdata = append(rdata, rdataOf(l))
+			ttl, _ = strconv.Atoi(f[1])
+		}
+	}
+	return rdata, ttl
+}
+
+// setDiff is what of a is not in b.
+func setDiff(a, b []string) []string {
+	var out []string
+	for _, v := range a {
+		if indexOf(b, v) < 0 {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // Results implements Applier.

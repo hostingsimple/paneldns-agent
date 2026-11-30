@@ -24,6 +24,7 @@ Usage:
   paneldns-agent update-units [--config FILE] (root) rewrite this server's unit drop-ins
   paneldns-agent apply-writebacks [--config FILE] (root) make spooled portal edits (cPanel; WRITEBACK=yes)
   paneldns-agent export-accounts  [--config FILE] (root) read panel accounts' emails (ACCOUNT_EMAILS=yes)
+  paneldns-agent export-owners    [--config FILE] (root) write CyberPanel's domain owners for the agent
   paneldns-agent prepare-state    (root; the package runs it) make the root helpers' directories
   paneldns-agent read-zone [--config FILE] [--state-dir DIR] ZONE (agent user; apply-writebacks starts it) a zone's canonical lines
   paneldns-agent version
@@ -70,6 +71,8 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		return cmdExportZones(args[1:], stdout, stderr)
 	case "export-accounts":
 		return cmdExportAccounts(args[1:], stdout, stderr)
+	case "export-owners":
+		return cmdExportOwners(args[1:], stdout, stderr)
 	case "prepare-state":
 		return cmdPrepareState(args[1:], stdout, stderr)
 	case "read-zone":

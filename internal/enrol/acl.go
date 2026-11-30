@@ -207,7 +207,10 @@ func PlanACLs(cfg config.Config) (*ACLPlan, error) {
 			}
 		}
 	}
-	if cfg.OwnersFile != "" {
+	// An owner file in the agent's state directory is a root helper's export
+	// the agent reads through its group (CyberPanel, D-47): root never sets
+	// an ACL there (D-42).
+	if cfg.OwnersFile != "" && cfg.OwnersFile != config.StateDir && !strings.HasPrefix(cfg.OwnersFile, config.StateDir+"/") {
 		if _, err := statFunc(rooted(cfg.OwnersFile)); err == nil {
 			read[cfg.OwnersFile] = true
 		}

@@ -48,6 +48,11 @@ Measured on a Plesk lab server (Plesk Obsidian 18.0.82.5, Debian 12, BIND 9.18 c
   `paneldns-agent-zones.path` and `.timer` where the agent reads a zone list (a BIND server whose
   agent is enabled). No re-enrolment. A server where 0.1.13's refusal had the key moved into a
   file of its own keeps working either way.
+- CyberPanel servers enrolled with an earlier version get no owner export until it is turned on:
+  `sudo paneldns-agent export-owners`, set
+  `OWNERS_FILE=/var/lib/paneldns-agent/owners/domainowners`, `sudo systemctl enable --now
+  paneldns-agent-owners.timer`, and restart the agent (INSTALL.md). The package makes
+  `/var/lib/paneldns-agent/owners/` on every server.
 - Downgrading to 0.1.13 or earlier: run `sudo paneldns-agent fix-acls` to give the agent its
   named.conf ACL back, and disable the zone list helper; those versions refuse a named.conf with
   a key in it.
@@ -91,8 +96,31 @@ Measured on a Plesk lab server (Plesk Obsidian 18.0.82.5, Debian 12, BIND 9.18 c
   `/etc/bind/named.conf` (no zones). The running named's `-t` now gives `CHROOT`, and its `-c` (or
   the `named -V` default) is read inside it.
 
+### Added
+
+- **Owners and portal edits on CyberPanel (D-47).** CyberPanel keeps no owner file; a new root
+  helper, `paneldns-agent export-owners` (`paneldns-agent-owners.service`, every five minutes by
+  `paneldns-agent-owners.timer`, and once at enrol), reads which account owns each zone, website
+  and child domain from CyberPanel's database (read-only, with the `mysql` client and root's own
+  `/root/.my.cnf`; no password is handled) and writes only "domain: user" lines to
+  `/var/lib/paneldns-agent/owners/domainowners` (`root:paneldns-agent` 0640 in a 0750 directory,
+  by descriptor). Enrol sets `OWNERS_FILE` to it. Zones are pushed with their owner, and
+  `WRITEBACK=yes` makes portal edits there through the local PowerDNS API. The helper's unit has
+  `CAP_DAC_READ_SEARCH` only, no network (MySQL by its socket) and `/root` read-only.
+- `cmd/paneldns-agent/writeback_lab_test.go` (build tag `lab`) makes portal edits on the server it
+  runs on with the agent's own applier, zone read and owner file and an in-memory PanelDNS.
+
 ### Changed
 
+- **Portal edits change one record at a time on PowerDNS (D-47).** The PowerDNS applier removes
+  and adds only the edited record (the API's PRUNE and EXTEND, PowerDNS 4.9.12 or 5.0.2 and later),
+  so the set's other records keep the form the panel stored (CyberPanel's TXT without quotes); a
+  REPLACE of the whole set was re-storing them with quotes. The zone is read again after the
+  change, and a change PowerDNS answered but didn't make (a PRUNE of a record stored in another
+  form, measured on 5.0.7), a TTL change of a set with other records, or an older PowerDNS writes
+  the whole set as before.
+- **A PowerDNS server without a panel answers portal edits `unsupported`** (D-47), like the
+  other panels the agent can't check an owner on; it answered `not_owner`.
 - `internal/engine/panel_lab_test.go` (build tag `lab`, never in CI) runs the push cycle against the
   server's real zone source with an in-memory PanelDNS, to time a panel's changes offline.
 

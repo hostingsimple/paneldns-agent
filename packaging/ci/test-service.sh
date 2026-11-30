@@ -67,6 +67,12 @@ systemctl start paneldns-agent-accounts.service || fail "paneldns-agent-accounts
 wait_log paneldns-agent-accounts.service '^export-accounts: ACCOUNT_EMAILS is off'
 journalctl -u paneldns-agent-accounts.service --no-pager -o cat | tail -n 4
 
+echo "== paneldns-agent-owners.service: the sandbox is set up and export-owners runs (D-47)"
+# Not a CyberPanel server: the helper removes the export, says so and succeeds.
+systemctl start paneldns-agent-owners.service || fail "paneldns-agent-owners failed to start: $(journalctl -u paneldns-agent-owners.service --no-pager -o cat | tail -n 5)"
+wait_log paneldns-agent-owners.service '^export-owners: nothing to export on'
+journalctl -u paneldns-agent-owners.service --no-pager -o cat | tail -n 2
+
 echo "== paneldns-agent-writeback.service: the sandbox is set up and apply-writebacks runs"
 # A oneshot that succeeds is unloaded at once, so its ExecMain* properties are gone:
 # the start's own result says whether the sandbox was set up (2xx fails the start).
