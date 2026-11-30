@@ -146,3 +146,34 @@ func TestApplyOneAdmit(t *testing.T) {
 		t.Fatalf("replay: %+v, applied %d times", res, a.n)
 	}
 }
+
+// Before d92ef45 an edit on a panel this version can't write to went
+// through Verify and the helper's record first. Now it answers unsupported
+// without touching the record: the id is not in the replay set and nothing
+// is counted against the caps, so the same id, and a full day's edits to the
+// zone, are still admitted afterwards.
+func TestUnsupportedNotCountedByHelperRecord(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "helper")
+	h := helperStore(t, dir)
+	ctx := context.Background()
+	w := createShop(t)
+	w.ExpiresAt = time.Now().Add(time.Hour).Unix()
+	read := func(context.Context, string) (*zonefile.Canonical, error) { return canon(t, zoneText), nil }
+	for i := 0; i < MaxPerZoneDay+5; i++ {
+		res := ApplyOne(ctx, w, fakeOwners{"mapped.example": "alice"}, read, Unsupported{Panel: "hestiacp"}, time.Now(), h.Admit)
+		if res.Code != CodeUnsupported {
+			t.Fatalf("edit %d: %+v", i, res)
+		}
+	}
+	h = helperStore(t, dir) // as saved on disk
+	if err := h.Admit(w, time.Now()); err != nil {
+		t.Fatalf("the id was recorded or counted for unsupported edits: %v", err)
+	}
+	for i := 1; i < MaxPerZoneDay; i++ {
+		other := w
+		other.ID = w.ID + int64(i)
+		if err := h.Admit(other, time.Now()); err != nil {
+			t.Fatalf("edit %d of the day refused after unsupported edits: %v", i+1, err)
+		}
+	}
+}

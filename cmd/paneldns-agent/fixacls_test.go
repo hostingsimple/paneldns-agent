@@ -207,3 +207,22 @@ func TestACLUnitHardening(t *testing.T) {
 		t.Errorf("path unit %v", path)
 	}
 }
+
+// A PowerDNS API source has no files to watch: update-units wrote the
+// watcher's drop-ins and printed "watching " with nothing after it.
+func TestSyncWatchUnitsQuietWithNothingToWatch(t *testing.T) {
+	withUnits(t)
+	var out bytes.Buffer
+	if _, err := syncWatchUnits(enrol.WatchList{}, &out, false); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "watching") {
+		t.Fatalf("output %q", out.String())
+	}
+	if _, err := syncWatchUnits(enrol.WatchList{Watch: []string{"/var/named"}}, &out, false); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "watching /var/named") {
+		t.Fatalf("output %q", out.String())
+	}
+}

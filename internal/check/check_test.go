@@ -341,3 +341,36 @@ func TestRequestedCheckCountsOtherViewZones(t *testing.T) {
 		t.Fatalf("requested check: %s", got)
 	}
 }
+
+// On a PowerDNS API server there are no zone files, so --check doesn't
+// advise the ACL watcher, whatever systemd says about it.
+func TestCheckACLWatcherNotForPowerDNS(t *testing.T) {
+	env := baseEnv(t)
+	env.Source = &source.PowerDNS{BaseURL: "http://127.0.0.1:1", KeyFile: filepath.Join(t.TempDir(), "absent")}
+	env.Systemctl = func(args ...string) (string, error) { return "inactive", errors.New("exit status 3") }
+	r := Run(context.Background(), env)
+	for _, i := range r.Items {
+		if strings.Contains(i.Message, "ACL watcher") || strings.Contains(i.Message, ACLPathUnit) {
+			t.Fatalf("ACL watcher advice on a PowerDNS server: %s", i.Message)
+		}
+	}
+}
+
+// Each section is printed once, also when a later check adds to a section
+// printed earlier (the unit drop-ins' line in [config] came after [zones]
+// and printed a second [config] heading).
+func TestWriteTextPrintsEachSectionOnce(t *testing.T) {
+	r := &Result{Version: "test"}
+	r.add("config", OK, "parsed")
+	r.add("zones", OK, "listed")
+	r.add("config", Warn, "unit drop-ins out of date")
+	var out bytes.Buffer
+	r.WriteText(&out)
+	text := out.String()
+	if strings.Count(text, "[config]") != 1 || strings.Count(text, "[zones]") != 1 {
+		t.Fatalf("a heading printed twice:\n%s", text)
+	}
+	if strings.Index(text, "unit drop-ins") > strings.Index(text, "[zones]") {
+		t.Fatalf("a [config] item printed under [zones]:\n%s", text)
+	}
+}

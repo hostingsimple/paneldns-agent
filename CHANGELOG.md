@@ -70,12 +70,22 @@ Measured on a Plesk lab server (Plesk Obsidian 18.0.82.5, Debian 12, BIND 9.18 c
   (new key, default 180; 0 restores serial-only), spread over the period and stretched on servers
   with more than 1,800 zones so that at most 600 zones are re-read a minute; nothing is pushed
   when a re-read finds no change. A serial change is still read on the next scan.
+- `apply-writebacks` logs every spooled entry it removes unread (a link, not the agent's, more
+  than one link, too large, not an edit, or named for another id): its name and the reason, never
+  its content. It removed them silently.
+- On a PowerDNS API server `--check` no longer advises enabling the ACL watcher, enrol no longer
+  enables it, and `update-units` no longer prints "watching" with an empty list: there are no zone
+  files to watch.
+- `--check`'s text report prints each section once; a late `[config]` item printed a second
+  `[config]` heading after `[zones]`.
+- The sample config's comment no longer offers `pdnsutil` as a `ZONE_SOURCE` (it is refused).
 - **Portal edits on a panel the agent can't write to answer `unsupported` (D-36).** On Plesk,
   and on any server without an owner file, the owner check ran first and answered `not_owner`
   ("this server reports no panel owners"), and an edit of a type the portal can't change answered
   `type_not_allowed`, so `unsupported` was never sent. The agent and the root helper now answer
   `unsupported` before anything else is checked, without reading the zone or counting the edit
-  against the caps.
+  against the caps (tested again for the root helper: its replay set and caps are
+  never touched by such an edit).
 - **A chrooted named found by its `-t`.** Enrol took the running named's `-c` as a host path, so
   without Plesk's `/etc/named.conf` link into the chroot it chose Debian's unused
   `/etc/bind/named.conf` (no zones). The running named's `-t` now gives `CHROOT`, and its `-c` (or

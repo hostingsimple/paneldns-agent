@@ -181,8 +181,14 @@ func TestSpoolInboxEntriesChecked(t *testing.T) {
 	os.WriteFile(filepath.Join(inbox, "3.json"), b3, 0o600)
 	os.Link(filepath.Join(inbox, "3.json"), filepath.Join(elsewhere, "3-link"))
 	os.WriteFile(filepath.Join(inbox, "4.json"), []byte(strings.Repeat(" ", MaxSpoolFile+1)), 0o600)
+	// Not JSON, and an edit under another id's name: removed, and the log
+	// says which and why without quoting them.
+	os.WriteFile(filepath.Join(inbox, "5.json"), []byte("secret-looking text"), 0o600)
+	os.WriteFile(filepath.Join(inbox, "6.json"), b1, 0o600)
 
 	s := openSpool(t, dir)
+	removed := map[string]string{}
+	s.Removed = func(name, reason string) { removed[name] = reason }
 	edits, err := s.Edits()
 	if err != nil {
 		t.Fatal(err)
@@ -190,9 +196,20 @@ func TestSpoolInboxEntriesChecked(t *testing.T) {
 	if len(edits) != 1 || edits[0].Writeback.ID != w.ID {
 		t.Fatalf("edits %+v", edits)
 	}
-	for _, n := range []string{"1.json", "2.json", "3.json", "4.json"} {
+	for _, n := range []string{"1.json", "2.json", "3.json", "4.json", "5.json", "6.json"} {
 		if _, err := os.Lstat(filepath.Join(inbox, n)); err == nil {
 			t.Errorf("%s kept", n)
+		}
+		if removed[n] == "" {
+			t.Errorf("%s removed without a log line", n)
+		}
+		if strings.Contains(removed[n], "secret-looking") {
+			t.Errorf("%s: the log quotes the entry: %q", n, removed[n])
+		}
+	}
+	for n, want := range map[string]string{"2.json": "not a regular file", "3.json": "2 links", "4.json": "larger than", "5.json": "doesn't parse", "6.json": "holds edit 1"} {
+		if !strings.Contains(removed[n], want) {
+			t.Errorf("%s: reason %q, want %q", n, removed[n], want)
 		}
 	}
 	if got, _ := os.ReadFile(target); string(got) != string(b1) {

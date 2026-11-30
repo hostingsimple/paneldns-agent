@@ -212,7 +212,9 @@ func syncWatchUnits(w enrol.WatchList, out io.Writer, reload bool) (changed bool
 	if !changed {
 		return false, nil
 	}
-	fmt.Fprintf(out, "ACL watcher drop-ins updated: watching %s\n", strings.Join(w.Watch, " "))
+	if len(w.Watch) > 0 { // a PowerDNS API source has no files to watch
+		fmt.Fprintf(out, "ACL watcher drop-ins updated: watching %s\n", strings.Join(w.Watch, " "))
+	}
 	if !reload {
 		return true, nil
 	}

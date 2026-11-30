@@ -353,10 +353,16 @@ func TestRunnerUnsupportedPanel(t *testing.T) {
 		t.Error("an unsupported edit counted against the zone's cap")
 	}
 
-	// The root helper's path answers the same.
-	res := ApplyOne(ctx, createShop(t), nil, r.Read, Unsupported{Panel: "plesk"}, time.Now(), nil)
+	// The root helper's path answers the same, without its record (replay
+	// set and caps) being asked.
+	admits := 0
+	res := ApplyOne(ctx, createShop(t), nil, r.Read, Unsupported{Panel: "plesk"}, time.Now(),
+		func(protocol.Writeback, time.Time) error { admits++; return nil })
 	if res.Status != protocol.WritebackFailed || res.Code != CodeUnsupported {
 		t.Fatalf("ApplyOne: %+v", res)
+	}
+	if admits != 0 || reads != 0 {
+		t.Fatalf("an unsupported edit reached the helper's record (%d) or read the zone (%d)", admits, reads)
 	}
 }
 

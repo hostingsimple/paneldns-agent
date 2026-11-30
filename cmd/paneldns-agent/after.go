@@ -94,14 +94,18 @@ func afterEnrol(o afterOptions) func(context.Context, config.Config, enrol.Detec
 			return nil
 		}
 		systemctl(o.out, "daemon-reload")
-		if o.noACL || o.noStart {
-			fmt.Fprintf(o.out, "--no-acl/--no-start: the ACL watcher is not enabled; enable it with: systemctl enable --now %s\n", enrol.ACLPathUnit)
-		} else if err := systemctl(o.out, "enable", enrol.ACLPathUnit); err != nil {
-			fmt.Fprintln(o.out, "warning:", err)
-		} else if err := systemctl(o.out, "restart", enrol.ACLPathUnit); err != nil {
-			fmt.Fprintln(o.out, "warning:", err)
-		} else {
-			fmt.Fprintf(o.out, "ACL watcher %s enabled: it restores the agent's read access when the panel writes zone files\n", enrol.ACLPathUnit)
+		// A PowerDNS API source has no zone files: nothing to watch, and no
+		// advice to enable the watcher.
+		if len(watch.Watch) > 0 {
+			if o.noACL || o.noStart {
+				fmt.Fprintf(o.out, "--no-acl/--no-start: the ACL watcher is not enabled; enable it with: systemctl enable --now %s\n", enrol.ACLPathUnit)
+			} else if err := systemctl(o.out, "enable", enrol.ACLPathUnit); err != nil {
+				fmt.Fprintln(o.out, "warning:", err)
+			} else if err := systemctl(o.out, "restart", enrol.ACLPathUnit); err != nil {
+				fmt.Fprintln(o.out, "warning:", err)
+			} else {
+				fmt.Fprintf(o.out, "ACL watcher %s enabled: it restores the agent's read access when the panel writes zone files\n", enrol.ACLPathUnit)
+			}
 		}
 		if bind && o.noStart {
 			fmt.Fprintf(o.out, "--no-start: the zone list helper is not enabled; enable it with: systemctl enable --now %s %s\n", enrol.ZonesPathUnit, enrol.ZonesTimerUnit)

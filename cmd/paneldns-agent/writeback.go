@@ -346,6 +346,10 @@ func cmdApplyWritebacks(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "paneldns-agent apply-writebacks:", err)
 		return 1
 	}
+	log := newLogger(cfg.LogLevel, stderr)
+	spool.Removed = func(name, reason string) {
+		log.Warn("spooled edit removed unread", "entry", name, "reason", reason)
+	}
 	edits, err := spool.Edits()
 	if err != nil {
 		fmt.Fprintln(stderr, "paneldns-agent apply-writebacks:", err)
@@ -358,7 +362,6 @@ func cmdApplyWritebacks(args []string, stdout, stderr io.Writer) int {
 	if p := panelName(); p != host.PanelCPanel {
 		applier = writeback.Unsupported{Panel: p}
 	}
-	log := newLogger(cfg.LogLevel, stderr)
 	ctx := context.Background()
 	owners := writebackOwners(newOwners(cfg))
 	n := 0

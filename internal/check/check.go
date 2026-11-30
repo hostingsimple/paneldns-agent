@@ -81,16 +81,25 @@ func (r *Result) add(section string, st Status, format string, a ...any) {
 	r.Items = append(r.Items, Item{Section: section, Status: st, Message: fmt.Sprintf(format, a...)})
 }
 
-// WriteText prints the report for a person.
+// WriteText prints the report for a person: each section once, in the
+// order it first appears, its items in the order they were added (a check
+// may add to a section printed earlier, such as the unit drop-ins' line in
+// [config]).
 func (r *Result) WriteText(w io.Writer) {
 	fmt.Fprintf(w, "paneldns-agent %s self-check\n", r.Version)
-	section := ""
+	var order []string
+	bySection := map[string][]Item{}
 	for _, i := range r.Items {
-		if i.Section != section {
-			section = i.Section
-			fmt.Fprintf(w, "\n[%s]\n", section)
+		if _, ok := bySection[i.Section]; !ok {
+			order = append(order, i.Section)
 		}
-		fmt.Fprintf(w, "  %-4s %s\n", strings.ToUpper(string(i.Status)), i.Message)
+		bySection[i.Section] = append(bySection[i.Section], i)
+	}
+	for _, section := range order {
+		fmt.Fprintf(w, "\n[%s]\n", section)
+		for _, i := range bySection[section] {
+			fmt.Fprintf(w, "  %-4s %s\n", strings.ToUpper(string(i.Status)), i.Message)
+		}
 	}
 	if r.Zone != nil {
 		fmt.Fprintf(w, "\n[zone %s]\n  hash %s  serial %d  records %d  stripped %d  signed_at_source %v\n\n%s",
@@ -374,6 +383,11 @@ func checkZoneList(r *Result, env Env, listing *source.Listing) {
 // it watches every zone directory.
 func checkACLWatcher(r *Result, env Env, listing *source.Listing) {
 	if env.Systemctl == nil {
+		return
+	}
+	// A PowerDNS API source has no zone files: the watcher has nothing to
+	// watch there, and advising it would be noise.
+	if _, ok := env.Source.(*source.BIND); !ok {
 		return
 	}
 	active, aerr := env.Systemctl("is-active", ACLPathUnit)
