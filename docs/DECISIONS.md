@@ -1306,10 +1306,48 @@ replaces D-41's view that the write-back spool needed nothing more.
 
 **Values handed to whmapi1** (D-36). Every field of an edit is refused when it holds a control
 character, the CAA value is printable ASCII without `"` or `\`, and an absolute record name's
-labels are checked like a relative one's. `whmapi1` URI-decodes its `key=value` arguments (an
-unencoded `+` arrives as a space), so `%` and `+` in a value are passed percent-encoded and the
-value cPanel decodes is exactly the checked one. To confirm on the lab DNSOnly box: a TXT record
-with `%22`, `+` and `%` in it round-trips through `addzonerecord` and `dumpzone` unchanged.
+labels are checked like a relative one's. Every byte of every value but the unreserved ones
+(letters, digits, `-`, `.`, `_`, `~`) is passed percent-encoded, so the value cPanel decodes is
+exactly the checked one (0.1.11 encoded only `%` and `+`).
+
+*Measured on the lab DNSOnly box* (cPanel & WHM 11.138, AlmaLinux 9, PowerDNS as the nameserver,
+2026-11-30; a throw-away `.test` zone made with `adddns` and removed with `killdns`; `.invalid`
+is refused by `adddns`):
+
+| Raw `txtdata=` argument | What cPanel stored (`dumpzone`) |
+|---|---|
+| `"a+b"` | `a b` (`+` decoded as a space) |
+| `"a%2Bb"`, `"100%25"`, `%22pct22%22` | `a+b`, `100%`, `pct22` (every `%XX` decoded, `%22` a quote) |
+| `"amp&type=NS&x=y"` | refused: "Supplied NS is invalid": `&` splits the arguments, `type=NS` became a parameter |
+| `"bs\b"`, `"bs%5Cb"` | `bsb` (WHM drops backslashes, encoded or not) |
+| `"two" "strings"` | `twostrings` (strings joined; `addzonerecord` splits again at 255 bytes) |
+| `"x\"y"` | `x"y` (one escaped quote kept); two or more quotes: only part kept |
+| repeated key (`txtdata=` twice) | the first wins |
+| every value fully percent-encoded, in every key (`domain`, `name`, `class`, `ttl`, `type`, `txtdata`, `address`) | decoded exactly |
+
+So `whmapi1` builds one query string from its arguments and decodes it: encoding only `%` and `+`
+left `&` free to end a TXT or CAA value and add a parameter of its own. With the full encoding,
+the lab test (`internal/writeback/cpanel_lab_test.go`, build tag `lab`, run as root on the box
+against the throw-away zone, through `CPanel.Apply`: the helper's own `addzonerecord`,
+`editzonerecord`, `removezonerecord` and `dumpzone` calls) took TXT values with one `"`, `%22`,
+`%5C`, `%0A` as text, `+`, `%` (also `%41`, `%zz`, a trailing `%`), `;`, `&type=NS&nsdname=…&line=1`,
+`café` and 403 bytes mixing all of them, each created, changed and removed, and after every step
+both `dumpzone` and the zone file read as a push reads it (named.conf, named-compilezone, the
+canonical form) gave back exactly the value. Also A, AAAA, CNAME, MX, SRV, a wildcard name, and
+CAA `issue "letsencrypt.org"`, `iodef "mailto:a+b@example.net"` (unencoded, cPanel refuses it: the
+`+` arrives as a space) and `iodef "https://example.net/caa?x=1&type=NS"`. cPanel itself refuses
+CAA `issue` parameters (`; validationmethods=dns-01`); that is reported as `refused_by_panel`.
+The backslash and two-quote refusals stay (WHM still stores `back\slash` as `backslash` and keeps
+only part of a value with two quotes).
+
+*Long TXT values.* `editzonerecord` mangles a value of more than one character-string: an edit to
+`"<250 a>" "ddd eee"` stored `<250 a>dd eee"`, one with an escaped quote in the first string lost
+everything after it. A single quoted string over 255 bytes given to `addzonerecord` left the zone
+file with nothing but cPanel's comment line (the throw-away zone was removed and made again). So an
+update whose new TXT value is over 255 bytes is made as `removezonerecord` and `addzonerecord`
+(the agent always sends 255-byte strings, which `addzonerecord` stores exactly), and the old
+record is added back when the add fails. Measured on the box: short to long to short updates come
+back exactly.
 
 **Smaller limits from the same review.** The server's `interval` and `resync` overlays are
 clamped (15 s to 1 day, 60 s to 30 days) before they become durations, which wrapped for huge
@@ -1325,12 +1363,40 @@ tag's own copy, so this stops a mistaken dispatch; against someone who can push 
 stays the environment's approval, with its deployment rules limited to `v*` tags and a tag
 ruleset, in the repository settings.
 
-**Not changed.** The write-back helper's unit keeps no `ProtectSystem=`: which paths whmapi1
-writes (cPanel's zone files, its caches and logs, named's configuration, its task queue) has not
-been measured on a cPanel server, and the CI service test has no cPanel to prove that a read-only
-`/usr` or `/etc` leaves it working. With the spool handled by descriptor the helper writes
-nothing else itself. Measure on the lab box before narrowing it. The default ACL on zone
-directories (D-22) is unchanged.
+**The write-back helper's unit, measured** (1.0 hardening, 2026-11-30; earlier this section said
+the unit kept no `ProtectSystem=` until whmapi1 was measured). On the lab box the helper was run
+through its unit with `ExecStart=` wrapped in `strace -f -e trace=file,process,network,ipc,signal`
+(and once with every system call), with `WRITEBACK=yes` for those runs only, and the cPanel
+`dnsadmin` daemon was traced (`strace -f -p`) during one edit:
+
+| | What it did |
+|---|---|
+| programs run | `paneldns-agent`; `systemctl` (cat, --version) and `systemd-run` for the agent's zone read (D-44); `whmapi1` → `apitool` → `whostmgr/bin/xml-api` |
+| files written by the helper's processes | the spool (`writeback/inbox` entries removed, `outbox/` and its results made), `/var/lib/paneldns-agent-writeback/applied.json`, and cPanel's API call counter `/var/cpanel/analytics/data/api_call_counts/root/<date>.ndjson` (appended) |
+| sockets | AF_UNIX `/var/cpanel/dnsadmin/sock` (`whmapi1` → dnsadmin), `/run/systemd/private` and `/run/dbus/system_bus_socket` (`systemd-run`, `systemctl`); one AF_INET socket opened by `xml-api` and never connected |
+| identity, capabilities | no `setuid`, `setgid`, `setgroups` or `capset`; `prlimit64` only within the hard limit; signals only within the process tree |
+| dnsadmin (its own service) | wrote the zone file (lock, temporary file, rename), `/var/named/cache/`, `/var/cpanel/dnsrequests_db/`, and ran `pdns_control bind-add-zone` and `pdns_control reload` |
+
+So `whmapi1` asks `dnsadmin` (`Cpanel::DnsUtils::AskDnsAdmin`: always the daemon's socket unless
+`dnsadminapp` is set in cpanel.config, which is empty there; when the daemon doesn't answer it
+asks systemd to restart it) and writes nothing it needs: with only the spool writable the API
+call counter isn't appended and the edit is made as before. The unit now has `ProtectSystem=strict`,
+`ReadWritePaths=/var/lib/paneldns-agent`, `ReadOnlyPaths=-/var/lib/paneldns-agent/accounts`,
+`CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH` (root's access to the
+agent's 0700 spool, and giving it the results; the result is no longer chmodded after the chown,
+so no `CAP_FOWNER`), `PrivateTmp=`, `PrivateDevices=`, `ProtectHome=`, `RestrictNamespaces=`,
+`RestrictSUIDSGID=`, `MemoryDenyWriteExecute=`, `SystemCallFilter=@system-service`, the kernel
+protections, and `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6` with `IPAddressAllow=localhost`
+as before. Verified on the box with the unit installed under `/run/systemd/system` (removed
+afterwards): create, update, a short-to-long-to-short TXT update, delete and two edits to one
+zone in one run all applied, and the sandbox probe showed `CapBnd 0000000000000007`, `write /etc
+denied`, `write /usr denied`, `write state ok`, `write accounts denied` (`ls /home` succeeds only
+because root with `CAP_DAC_OVERRIDE` lists `ProtectHome=`'s empty directory). Run under this unit,
+0.1.11's helper failed to write its results (`chmod … operation not permitted`), which is what the
+reordering is for. Not measured: other cPanel versions, and a server where `dnsadmin` is down (the
+restart goes through systemd; cPanel's warning about it can't be written to
+`/usr/local/cpanel/logs` here). If a cPanel version needs more, the place to add it is a drop-in
+with `ReadWritePaths=`. The default ACL on zone directories (D-22) is unchanged (D-44).
 
 **Tests.** Unit tests (Linux) plant links at the result's names; link `writeback/`, the outbox
 and the inbox to other directories; put a FIFO, a hard-linked file and an oversized file in the
@@ -1371,3 +1437,78 @@ then 0.1.11 with the list, and checks that 0.1.9 and 0.1.10 are gone from the tr
 APT and YUM metadata in both architectures, that the metadata verifies, that resign mode keeps
 them out, that publishing 0.1.10 again is refused, and that dnf (AlmaLinux 9) and apt (Debian)
 list only 0.1.8 and 0.1.11 and install 0.1.11.
+
+## D-44 1.0 hardening: root never parses zones; links, inherited ACLs and the PowerDNS address (D-22, D-36, D-42)
+
+**Question** (the reviews' open items before 1.0.0, 2026-11-30). Four things were left: the
+write-back helper re-read the zone for its conflict check as root (second review R2-4); an
+`$INCLUDE` target was allowed by its path string, so a link below an allowed directory was
+followed (first review L-7); a default ACL on a directory makes the kernel ignore the umask for
+what is created there (first review L-6); and `PDNS_API_URL` took `localhost`, which the listener
+check maps to 127.0.0.1 while the client may dial `::1` (first review I-1).
+
+**Decision.**
+
+- **The helper's zone read runs as the agent user, in the agent's sandbox.** `apply-writebacks`
+  starts `paneldns-agent read-zone [--config FILE] ZONE` through the same transient-unit path as
+  `--check` run as root (D-34, D-42: `systemd-run` with every sandbox setting of
+  `paneldns-agent.service` and its drop-ins, `RuntimeMaxSec=300`), and `read-zone` reads the zone
+  exactly as a push does (listing, the source's read, the canonical form) and prints
+  `{"lines": [...]}`. `read-zone` refuses to run as root and takes only a lower-case zone name.
+  Root takes at most 8 MB of that output, refuses unknown fields, and compares one record set's
+  hash; nothing it parses comes from a zone file. Without `systemd-run` or the unit the read
+  fails and the edit isn't made. The child's error is passed on as its first line, control
+  characters and invalid UTF-8 shown as `?`, at most 200 bytes, and every result message the
+  agent or the helper writes is printable UTF-8, at most 255 bytes, cut at a character
+  boundary. *Consequence measured on the lab box*: cPanel's `dnsadmin` writes a zone file anew on
+  every edit (mode 0600, ACL mask `---`), so the agent can't read it until the ACL watcher (D-30)
+  has put its entry back. A later edit to the same zone in one run is therefore retried while the
+  read fails with "permission denied", every 0.5 s for up to 15 s (on the box, with the ACL put
+  back after 3 s as the watcher would, both edits were applied in 4 s). With the watcher off the
+  edit fails, as the agent's own push of that zone does.
+- **`$INCLUDE` targets are read beneath their root.** `includeAllowed` returns the allowed root a
+  target is under (the longest, when they nest), and the file is read with
+  `safefs.ReadBeneath`: the root is opened (it may itself be a link: named's directory and the
+  zone directories come from root's named.conf), then each component below it with `O_NOFOLLOW`
+  (directories `O_DIRECTORY`), the file `O_NONBLOCK`, regular and at most 16 MB. A link at any
+  component is refused with `ErrLink`, in the pre-check and in the built-in parser. named-compilezone
+  still opens the includes itself, by name; a link swapped in after the pre-check is followed by
+  it, with the agent user's access only (the agent, and since this decision the helper's read,
+  are that user). The zone file itself is read as named.conf names it, links included.
+- **New state files get exactly their mode.** `safefs` `Create` and `Mkdir` (so `Ensure`, the
+  outbox and its results, `accounts/` and the export) and `state.WriteAtomic` remove the access
+  and default ACL a new file or directory inherited (`fremovexattr`, on its descriptor) and set
+  its mode with `fchmod`. With a default ACL the umask doesn't apply, and the default ACL's named
+  entries get access up to the new file's group bits, so a 0640 result could have been readable
+  by a user an admin named in a default ACL on `/var/lib`. `prepare-state` also removes a default
+  ACL from the state directory. The agent's 0600 files were safe already (mask 0), and are
+  handled the same way.
+- **The default ACL on zone directories (D-22) stays.** The first review's L-6 also noted that the
+  agent's `d:u:paneldns-agent:r` on a zone directory without a default ACL makes setfacl add
+  default base entries from the directory's mode, so a panel that creates zone files relying on
+  its umask gets them as wide as the directory. Restrictive base entries (`d:g::---,d:o::---`)
+  would stop named or the panel reading new zone files where they read through the group, and
+  that can only be checked per panel. On the cPanel lab box `/var/named` has no default entry of
+  the agent's, and dnsadmin writes zone files 0600 itself, so it doesn't arise there.
+- **`PDNS_API_URL` must be a loopback address literal.** `localhost` (any case) and other names are
+  refused when the config is loaded, with the address to write instead; IPv4-mapped and zoned
+  forms and user info are refused too. The listener check and the client then use the same
+  address. Enrol has always written a literal; a hand-written `localhost` stops the agent at start
+  with that message (CHANGELOG, Upgrading).
+
+**Tests.** `read-zone` prints the canonical lines and refuses root and bad zone names; the parse
+of its output refuses unknown fields and makes the error safe and short; the helper's reader
+refuses a bad zone name before starting anything and fails (never reads in process) without
+`systemd-run`; the retry waits on "permission denied" only and is bounded. Linux: an `$INCLUDE`
+through a link to a file outside, a link to a file inside and a linked directory are refused by
+the pre-check and the parser, and the linked target's text is not in the error. Linux, with a
+default ACL giving another uid rwx and others r: safefs `Create`, `Mkdir`, `Ensure`, `ExactMode`
+and `state.WriteAtomic` leave no inherited ACL and exactly the mode; `StripDefaultACL` removes the
+directory's. Config: `localhost`, `LocalHost`, a name, `::ffff:127.0.0.1`, a zoned address and user
+info refused; 127.0.0.2 and `::1` taken. On the lab box: the round trip of D-42 and the helper
+through its narrowed unit, reading the zone with `read-zone`.
+
+**Residual risk.** The helper's read trusts the agent user's answer for the conflict check: a
+compromised agent can make a conflict look absent. That check protects panel edits from being
+overwritten by PanelDNS, not the server from the agent, and the agent already decides what it
+spools (D-36, the first review's I-4).

@@ -93,10 +93,9 @@ func checkListener(base string, readFile func(string) ([]byte, error)) error {
 	if err != nil {
 		return err
 	}
+	// An address literal only (config.ValidatePDNSURL refuses names, D-44):
+	// the socket checked here is the one the API key is sent to.
 	host := u.Hostname()
-	if host == "localhost" {
-		host = "127.0.0.1"
-	}
 	ip := net.ParseIP(host)
 	if ip == nil {
 		return fmt.Errorf("PowerDNS API host %q is not an IP address", host)

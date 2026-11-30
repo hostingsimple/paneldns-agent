@@ -3,9 +3,11 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
@@ -13,11 +15,13 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/hostingsimple/paneldns-agent/internal/enrol"
 	"github.com/hostingsimple/paneldns-agent/internal/safefs"
 	"github.com/hostingsimple/paneldns-agent/internal/state"
 	"github.com/hostingsimple/paneldns-agent/internal/syspath"
+	"github.com/hostingsimple/paneldns-agent/internal/zonefile"
 )
 
 // errNoAgentUser means the agent user doesn't exist (the package creates it).
@@ -164,4 +168,56 @@ func repairCheckState(dir string, out io.Writer) error {
 		fmt.Fprintf(out, "gave %s back to %s (an earlier --check run as root left it owned by root)\n", filepath.Join(dir, n), enrol.User)
 	}
 	return err
+}
+
+// readZoneTimeout bounds the agent's zone read for the write-back helper:
+// the transient unit's RuntimeMaxSec=, and the helper's wait for it.
+const readZoneTimeout = 5 * time.Minute
+
+// agentZoneReader is the write-back helper's zone read (D-44): read-zone
+// as the agent user in the agent service's sandbox, never root reading
+// zone files. Without that sandbox the edit can't be checked and is not
+// made.
+var agentZoneReader = func(configPath string) func(ctx context.Context, zone string) (*zonefile.Canonical, error) {
+	return func(ctx context.Context, zone string) (*zonefile.Canonical, error) {
+		if !zoneArgRe.MatchString(zone) || len(zone) > 253 {
+			return nil, errors.New("not a zone name the agent reads")
+		}
+		self, err := os.Executable()
+		if err != nil {
+			return nil, err
+		}
+		cmd, err := agentCommand(self, "read-zone", "--config", configPath, zone)
+		if err != nil {
+			return nil, fmt.Errorf("the agent's zone read can't be started: %s", childMessage([]byte(err.Error())))
+		}
+		// The transient unit ends itself after the timeout too, should
+		// systemd-run be stopped first.
+		cmd.Args = append([]string{cmd.Args[0], "-p", fmt.Sprintf("RuntimeMaxSec=%d", int(readZoneTimeout.Seconds()))}, cmd.Args[1:]...)
+		stdout := &cappedBuffer{limit: maxReadZoneOutput}
+		stderr := &cappedBuffer{limit: 16 << 10}
+		cmd.Stdout, cmd.Stderr = stdout, stderr
+		if err := cmd.Start(); err != nil {
+			return nil, fmt.Errorf("the agent's zone read can't be started: %s", childMessage([]byte(err.Error())))
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		timer := time.NewTimer(readZoneTimeout + 10*time.Second)
+		defer timer.Stop()
+		select {
+		case err = <-done:
+		case <-ctx.Done():
+			cmd.Process.Kill()
+			<-done
+			return nil, ctx.Err()
+		case <-timer.C:
+			cmd.Process.Kill()
+			<-done
+			return nil, errors.New("the agent's zone read took too long")
+		}
+		if stdout.over {
+			return nil, errors.New("the agent's zone read gave more than a zone")
+		}
+		return parseReadZone(stdout.Bytes(), stderr.Bytes(), err)
+	}
 }

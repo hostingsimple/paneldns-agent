@@ -24,6 +24,7 @@ Usage:
   paneldns-agent apply-writebacks [--config FILE] (root) make spooled portal edits (cPanel; WRITEBACK=yes)
   paneldns-agent export-accounts  [--config FILE] (root) read panel accounts' emails (ACCOUNT_EMAILS=yes)
   paneldns-agent prepare-state    (root; the package runs it) make the accounts helper's directory
+  paneldns-agent read-zone [--config FILE] ZONE (agent user; apply-writebacks starts it) a zone's canonical lines
   paneldns-agent version
 
 --code - reads the enrolment code from standard input
@@ -68,6 +69,8 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		return cmdExportAccounts(args[1:], stdout, stderr)
 	case "prepare-state":
 		return cmdPrepareState(args[1:], stdout, stderr)
+	case "read-zone":
+		return cmdReadZone(args[1:], stdout, stderr)
 	case "version", "--version", "-v":
 		fmt.Fprintln(stdout, version.Version)
 		return 0

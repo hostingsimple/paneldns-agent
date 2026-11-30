@@ -3,10 +3,13 @@
 package safefs
 
 import (
+	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path"
 	"syscall"
+	"unsafe"
 )
 
 // oPath is O_PATH (the syscall package defines it on arm64 only).
@@ -152,7 +155,84 @@ func (d *Dir) Create(name string, perm fs.FileMode) (*os.File, error) {
 	if err != nil {
 		return nil, pathErr("create", d.sub(name), err)
 	}
+	// D-44 (review L-6): an ACL the file inherited from a default ACL on d
+	// is removed, and the mode set exactly: with a default ACL the kernel
+	// ignores the umask, and its named entries would read the file up to
+	// perm's group bits.
+	if err := exactMode(fd, perm); err != nil {
+		syscall.Close(fd)
+		syscall.Unlinkat(d.fd, name)
+		return nil, pathErr("create", d.sub(name), err)
+	}
 	return os.NewFile(uintptr(fd), d.sub(name)), nil
+}
+
+// ACL extended attributes (acl(5)).
+const (
+	xattrACLAccess  = "system.posix_acl_access"
+	xattrACLDefault = "system.posix_acl_default"
+)
+
+// stripACLs removes fd's access ACL and, for a directory, its default ACL.
+// None there, or a file system without ACLs, is not an error.
+func stripACLs(fd int) error {
+	for _, name := range []string{xattrACLAccess, xattrACLDefault} {
+		p, err := syscall.BytePtrFromString(name)
+		if err != nil {
+			return err
+		}
+		_, _, e := syscall.Syscall(syscall.SYS_FREMOVEXATTR, uintptr(fd), uintptr(unsafe.Pointer(p)), 0)
+		switch e {
+		case 0, syscall.ENODATA, syscall.ENOTSUP, syscall.EINVAL:
+			// EINVAL: a default ACL on a file that isn't a directory.
+		default:
+			return e
+		}
+	}
+	return nil
+}
+
+// exactMode gives fd exactly perm: no ACL, no default ACL.
+func exactMode(fd int, perm fs.FileMode) error {
+	if err := stripACLs(fd); err != nil {
+		return err
+	}
+	return syscall.Fchmod(fd, uint32(perm.Perm()))
+}
+
+// ExactMode gives an open file exactly mode perm, with any ACL it
+// inherited (and a directory's default ACL) removed (D-44).
+func ExactMode(f *os.File, perm fs.FileMode) error {
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var e error
+	if err := rc.Control(func(fd uintptr) { e = exactMode(int(fd), perm) }); err != nil {
+		return err
+	}
+	return pathErr("chmod", f.Name(), e)
+}
+
+// StripDefaultACL removes the directory's default ACL (its access ACL and
+// mode stay as they are). None there is not an error.
+func (d *Dir) StripDefaultACL() error {
+	p, err := syscall.BytePtrFromString(xattrACLDefault)
+	if err != nil {
+		return err
+	}
+	_, _, e := syscall.Syscall(syscall.SYS_FREMOVEXATTR, uintptr(d.fd), uintptr(unsafe.Pointer(p)), 0)
+	switch e {
+	case 0, syscall.ENODATA, syscall.ENOTSUP:
+		return nil
+	}
+	return pathErr("removexattr", d.name, e)
+}
+
+// ExactMode gives the directory exactly mode perm on its descriptor, with
+// its access and default ACLs removed (D-44).
+func (d *Dir) ExactMode(perm fs.FileMode) error {
+	return pathErr("chmod", d.name, exactMode(d.fd, perm))
 }
 
 // Remove unlinks the entry name (a link is removed, not its target). A
@@ -181,7 +261,17 @@ func (d *Dir) Mkdir(name string, perm fs.FileMode) error {
 	if err := checkName(name); err != nil {
 		return err
 	}
-	return pathErr("mkdir", d.sub(name), syscall.Mkdirat(d.fd, name, uint32(perm.Perm())))
+	if err := syscall.Mkdirat(d.fd, name, uint32(perm.Perm())); err != nil {
+		return pathErr("mkdir", d.sub(name), err)
+	}
+	// D-44 (review L-6): no ACL inherited from a default ACL on d, so the
+	// new directory has exactly perm and passes nothing on.
+	fd, err := syscall.Openat(d.fd, name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return pathErr("mkdir", d.sub(name), err)
+	}
+	defer syscall.Close(fd)
+	return pathErr("mkdir", d.sub(name), exactMode(fd, perm))
 }
 
 // Chown sets the directory's owner on its descriptor.
@@ -200,4 +290,49 @@ func openNonblock(p string) (*os.File, error) {
 		return nil, pathErr("open", p, err)
 	}
 	return os.NewFile(uintptr(fd), p), nil
+}
+
+func readBeneath(root string, parts []string, max int64) ([]byte, error) {
+	fd, err := syscall.Open(root, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, pathErr("open", root, err)
+	}
+	d := &Dir{fd: fd, name: root}
+	defer func() { d.Close() }()
+	for _, p := range parts[:len(parts)-1] {
+		sub, err := d.OpenDir(p)
+		if err != nil {
+			return nil, linkErr(err, d.sub(p))
+		}
+		d.Close()
+		d = sub
+	}
+	last := parts[len(parts)-1]
+	f, fi, err := d.Open(last)
+	if err != nil {
+		return nil, linkErr(err, d.sub(last))
+	}
+	defer f.Close()
+	if !fi.IsRegular() {
+		return nil, &fs.PathError{Op: "read", Path: d.sub(last), Err: ErrNotRegular}
+	}
+	if fi.Size > max {
+		return nil, fmt.Errorf("%s is larger than %d bytes", d.sub(last), max)
+	}
+	return ReadAllLimit(f, max, d.sub(last))
+}
+
+// linkErr reports ELOOP from an O_NOFOLLOW open (a link at the name), or
+// ENOTDIR from an O_DIRECTORY|O_NOFOLLOW one (a link to a directory, or a
+// file), as ErrLink when the name is a link.
+func linkErr(err error, p string) error {
+	if errors.Is(err, syscall.ELOOP) {
+		return &fs.PathError{Op: "open", Path: p, Err: ErrLink}
+	}
+	if errors.Is(err, syscall.ENOTDIR) {
+		if fi, lerr := os.Lstat(p); lerr == nil && fi.Mode()&fs.ModeSymlink != 0 {
+			return &fs.PathError{Op: "open", Path: p, Err: ErrLink}
+		}
+	}
+	return err
 }

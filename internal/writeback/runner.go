@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hostingsimple/paneldns-agent/internal/protocol"
 	"github.com/hostingsimple/paneldns-agent/internal/zonefile"
@@ -116,10 +118,28 @@ func (r *Runner) ack(ctx context.Context, pullErr error) (int, error) {
 }
 
 func result(w protocol.Writeback, status, code, msg string) *protocol.WritebackResult {
-	if len(msg) > 255 {
-		msg = msg[:255]
+	return &protocol.WritebackResult{ID: w.ID, Nonce: w.Nonce, Status: status, Code: code, Message: resultMessage(msg)}
+}
+
+// MaxMessage caps a result's message, in bytes.
+const MaxMessage = 255
+
+// resultMessage is msg as a result carries it to PanelDNS (D-44): control
+// characters and bytes that aren't UTF-8 shown as "?", at most MaxMessage
+// bytes, cut at a character boundary. A message may quote a panel's or a
+// zone file's text (a parse error, cPanel's reason).
+func resultMessage(msg string) string {
+	var b strings.Builder
+	for _, r := range msg {
+		if r == utf8.RuneError || r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+			r = '?'
+		}
+		if b.Len()+utf8.RuneLen(r) > MaxMessage {
+			break
+		}
+		b.WriteRune(r)
 	}
-	return &protocol.WritebackResult{ID: w.ID, Nonce: w.Nonce, Status: status, Code: code, Message: msg}
+	return b.String()
 }
 
 func failed(w protocol.Writeback, f *Failure) *protocol.WritebackResult {

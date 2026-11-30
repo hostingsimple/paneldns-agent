@@ -173,5 +173,32 @@ func Ensure(parent *Dir, name string, mode fs.FileMode, uid, gid int) error {
 	if err := d.Chown(uid, gid); err != nil {
 		return err
 	}
-	return d.Chmod(mode)
+	return d.ExactMode(mode)
+}
+
+// ErrLink is ReadBeneath's refusal of a symbolic link below its root.
+var ErrLink = errors.New("a symbolic link; not followed")
+
+// beneathParts splits rel, a path relative to a root, into its names.
+func beneathParts(rel string) ([]string, error) {
+	parts := strings.Split(rel, "/")
+	for _, p := range parts {
+		if err := checkName(p); err != nil {
+			return nil, err
+		}
+	}
+	return parts, nil
+}
+
+// ReadBeneath reads root/rel, a regular file of at most max bytes, without
+// following a symbolic link at any component below root (root itself, the
+// panel's or named's directory, is followed). It never blocks on a FIFO.
+// So a link put inside a directory the zone files live in can't make the
+// reader open a file elsewhere (D-44).
+func ReadBeneath(root, rel string, max int64) ([]byte, error) {
+	parts, err := beneathParts(rel)
+	if err != nil {
+		return nil, err
+	}
+	return readBeneath(root, parts, max)
 }

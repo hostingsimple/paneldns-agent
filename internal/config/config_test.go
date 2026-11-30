@@ -68,6 +68,15 @@ func TestParse(t *testing.T) {
 		{name: "pdnsutil not yet", text: base + "ZONE_SOURCE=pdnsutil\n", wantErr: "later version"},
 		{name: "pdns api must be loopback", text: base + "ZONE_SOURCE=powerdns-api\nPDNS_API_URL=http://192.0.2.1:8081\n", wantErr: "loopback"},
 		{name: "pdns api loopback v6", text: base + "ZONE_SOURCE=powerdns-api\nPDNS_API_URL=http://[::1]:8081\n"},
+		// D-44 (first review I-1): the listener check is made for one address;
+		// a name may be dialled at another, so only address literals.
+		{name: "pdns api localhost", text: base + "ZONE_SOURCE=powerdns-api\nPDNS_API_URL=http://localhost:8081\n", wantErr: "use http://127.0.0.1:8081 or http://[::1]:8081"},
+		{name: "pdns api LOCALHOST", text: base + "ZONE_SOURCE=powerdns-api\nPDNS_API_URL=https://LocalHost\n", wantErr: "not localhost"},
+		{name: "pdns api other name", text: base + "ZONE_SOURCE=powerdns-api\nPDNS_API_URL=http://pdns.local:8081\n", wantErr: "loopback"},
+		{name: "pdns api mapped v4", text: base + "ZONE_SOURCE=powerdns-api\nPDNS_API_URL=http://[::ffff:127.0.0.1]:8081\n", wantErr: "loopback"},
+		{name: "pdns api zone", text: base + "ZONE_SOURCE=powerdns-api\nPDNS_API_URL=http://[fe80::1%25lo]:8081\n", wantErr: "loopback"},
+		{name: "pdns api user info", text: base + "ZONE_SOURCE=powerdns-api\nPDNS_API_URL=http://u:p@127.0.0.1:8081\n", wantErr: "user info"},
+		{name: "pdns api 127/8", text: base + "ZONE_SOURCE=powerdns-api\nPDNS_API_URL=http://127.0.0.2:8081\n"},
 		{name: "relative zones file", text: base + "ZONES_FILE=named.conf\n", wantErr: "absolute"},
 		{name: "bad exclude", text: base + "EXCLUDE=[a\n", wantErr: "EXCLUDE"},
 		{name: "no equals", text: base + "JUNK\n", wantErr: "KEY=VALUE"},

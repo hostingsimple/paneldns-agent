@@ -339,7 +339,7 @@ func TestCPanelCalls(t *testing.T) {
 	if _, err := cp.Apply(ctx, edit("create", nil, &protocol.WritebackRecord{Name: "@", Type: "TXT", Content: "hello world", TTL: 300})); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{WHMAPI1, "--output=json", "addzonerecord", "domain=mapped.example", "name=mapped.example.", "class=IN", "ttl=300", "type=TXT", `txtdata="hello world"`}
+	want := []string{WHMAPI1, "--output=json", "addzonerecord", "domain=mapped.example", "name=mapped.example.", "class=IN", "ttl=300", "type=TXT", "txtdata=%22hello%20world%22"}
 	if strings.Join(calls[0], "|") != strings.Join(want, "|") {
 		t.Fatalf("create argv %q", calls[0])
 	}
@@ -403,5 +403,59 @@ func TestPowerDNSReplace(t *testing.T) {
 	if method != http.MethodPatch || path != "/api/v1/servers/localhost/zones/mapped.example." || key != "secret" ||
 		set["changetype"] != "REPLACE" || set["name"] != "mapped.example." || len(recs) != 2 {
 		t.Fatalf("PATCH %s %s %q %+v", method, path, key, set)
+	}
+}
+
+// D-42 (measured on WHM 11.138): editzonerecord mangles a TXT value of
+// more than one character-string, so such an update removes the record and
+// adds the new one; a failed add puts the old record back.
+func TestCPanelLongTXTUpdateIsRemoveAndAdd(t *testing.T) {
+	ctx := context.Background()
+	long := strings.Repeat("v=DKIM1; k=rsa; p=MIIB", 15)
+	dump := `{"metadata":{"result":1},"data":{"zone":[{"record":[
+		{"Line":21,"name":"sel._domainkey.mapped.example.","type":"TXT","txtdata":"short","ttl":300}]}]}}`
+	var calls []string
+	failAdd := 0
+	cp := CPanel{Run: func(_ context.Context, argv []string) ([]byte, error) {
+		calls = append(calls, argv[2])
+		switch argv[2] {
+		case "dumpzone":
+			return []byte(dump), nil
+		case "addzonerecord":
+			if failAdd > 0 {
+				failAdd--
+				return []byte(`{"metadata":{"result":0,"reason":"nope"}}`), nil
+			}
+		case "removezonerecord":
+			if argv[len(argv)-1] != "line=21" {
+				t.Fatalf("removes %q", argv)
+			}
+		}
+		return []byte(`{"metadata":{"result":1}}`), nil
+	}}
+	old := &protocol.WritebackRecord{Name: "sel._domainkey", Type: "TXT", Content: "short", TTL: 300}
+	nw := &protocol.WritebackRecord{Name: "sel._domainkey", Type: "TXT", Content: long, TTL: 300}
+	if _, err := cp.Apply(ctx, edit("update", old, nw)); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(calls, " "); got != "dumpzone removezonerecord addzonerecord" {
+		t.Fatalf("calls %s", got)
+	}
+	calls, failAdd = nil, 1
+	_, err := cp.Apply(ctx, edit("update", old, nw))
+	if err == nil || !strings.Contains(err.Error(), "put back") {
+		t.Fatalf("failed add: %v", err)
+	}
+	if got := strings.Join(calls, " "); got != "dumpzone removezonerecord addzonerecord addzonerecord" {
+		t.Fatalf("calls %s", got)
+	}
+	// A value of one character-string is still edited in place.
+	calls = nil
+	nw.Content = strings.Repeat("x", 255)
+	if _, err := cp.Apply(ctx, edit("update", old, nw)); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(calls, " "); got != "dumpzone editzonerecord" {
+		t.Fatalf("calls %s", got)
 	}
 }

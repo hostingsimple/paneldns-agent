@@ -45,13 +45,29 @@ type whmResult struct {
 	} `json:"data"`
 }
 
-// whmEscape makes a value survive whmapi1's own decoding of its key=value
-// arguments, which URI-decodes them (a "+" in an unencoded value arrives as
-// a space): "%" and "+" are percent-encoded, and nothing else is, so the
-// decoded value is exactly the checked one. Without this, "%0A", "%22" or
-// "%5C" in a value would reach cPanel as a newline, a quote or a backslash
-// after every check here had passed.
-var whmEscape = strings.NewReplacer("%", "%25", "+", "%2B")
+// whmEscape makes a value survive whmapi1's own handling of its key=value
+// arguments, which it joins into one query string and URI-decodes
+// (measured on cPanel & WHM 11.138, D-42): an unencoded "+" arrives as a
+// space, "%22" as a quote, and an "&" ends the value and starts another
+// argument, so "x&type=NS" would add a parameter of its own. Every byte but
+// the unreserved ones (RFC 3986: letters, digits, "-", ".", "_", "~") is
+// therefore percent-encoded, in every value: whmapi1 decodes them all,
+// whatever the key, so the value cPanel acts on is exactly the checked one.
+func whmEscape(v string) string {
+	const hex = "0123456789ABCDEF"
+	var b strings.Builder
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '-' || c == '.' || c == '_' || c == '~' {
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteByte('%')
+		b.WriteByte(hex[c>>4])
+		b.WriteByte(hex[c&15])
+	}
+	return b.String()
+}
 
 // whmArg is key=value with the value escaped for whmapi1.
 func whmArg(kv string) string {
@@ -59,7 +75,7 @@ func whmArg(kv string) string {
 	if !ok {
 		return kv
 	}
-	return k + "=" + whmEscape.Replace(v)
+	return k + "=" + whmEscape(v)
 }
 
 func (c CPanel) call(ctx context.Context, fn string, args ...string) (*whmResult, error) {
@@ -199,6 +215,32 @@ func (c CPanel) line(ctx context.Context, zone, owner string, r *protocol.Writeb
 	return "", fail(CodeRefusedByPanel, "the record to change isn't in cPanel's zone")
 }
 
+// longTXT: a TXT value of more than one character-string (over 255
+// bytes). editzonerecord mangles one (measured on WHM 11.138, D-42: a
+// quote moved, characters lost), while addzonerecord stores it exactly.
+func longTXT(r *protocol.WritebackRecord) bool {
+	return r != nil && strings.EqualFold(r.Type, "TXT") && len(r.Content) > 255
+}
+
+// replace changes the record at line by removing it and adding the new
+// one (p), for the values editzonerecord can't store. When the add fails,
+// the old record is added back.
+func (c CPanel) replace(ctx context.Context, zone, line, owner string, old *protocol.WritebackRecord, p []string) error {
+	if _, err := c.call(ctx, "removezonerecord", "zone="+zone, "line="+line); err != nil {
+		return err
+	}
+	_, err := c.call(ctx, "addzonerecord", append([]string{"domain=" + zone}, p...)...)
+	if err == nil {
+		return nil
+	}
+	if op, perr := params(owner, old); perr == nil {
+		if _, rerr := c.call(ctx, "addzonerecord", append([]string{"domain=" + zone}, op...)...); rerr == nil {
+			return fmt.Errorf("%w (the old record was put back)", err)
+		}
+	}
+	return fmt.Errorf("%w (the old record was removed and could not be put back)", err)
+}
+
 // Apply makes w with whmapi1. Never pending: it runs in the root helper.
 func (c CPanel) Apply(ctx context.Context, w protocol.Writeback) (bool, error) {
 	owner, err := Owner(w.Name, w.Zone)
@@ -222,6 +264,9 @@ func (c CPanel) Apply(ctx context.Context, w protocol.Writeback) (bool, error) {
 		l, err := c.line(ctx, zone, owner, w.Old)
 		if err != nil {
 			return false, err
+		}
+		if longTXT(w.New) {
+			return false, c.replace(ctx, zone, l, owner, w.Old, p)
 		}
 		_, err = c.call(ctx, "editzonerecord", append([]string{"domain=" + zone, "line=" + l}, p...)...)
 		return false, err

@@ -373,12 +373,12 @@ func (s *Spool) WriteResult(r protocol.WritebackResult) error {
 	if err != nil {
 		return err
 	}
+	// Create gave it exactly 0640 (the unit's UMask=0077 aside, and with no
+	// ACL inherited, D-44) while it was still root's, so giving it to the
+	// agent user is the last change: the helper needs no CAP_FOWNER.
 	_, err = f.Write(b)
 	if err == nil {
 		err = f.Chown(s.uid, s.gid)
-	}
-	if err == nil {
-		err = f.Chmod(0o640) // the unit's UMask=0077
 	}
 	if cerr := f.Close(); err == nil {
 		err = cerr

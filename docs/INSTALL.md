@@ -255,8 +255,10 @@ sudo systemctl enable --now paneldns-agent-writeback.path   # cPanel only: whmap
 sudo systemctl restart paneldns-agent
 ```
 
-On a PowerDNS server the agent makes the edit itself through the local API; the path unit isn't
-needed. Each edit is logged (`journalctl -u paneldns-agent`, and `-u paneldns-agent-writeback` on
+On cPanel the helper reads the zone with the agent user's access (docs/DECISIONS.md D-44), and
+cPanel writes a zone file anew, without the agent's ACL, on every edit, so the ACL watcher must be
+on (`systemctl is-enabled paneldns-agent-acl.path`; enrol turns it on). On a PowerDNS server the
+agent makes the edit itself through the local API; the path unit isn't needed. Each edit is logged (`journalctl -u paneldns-agent`, and `-u paneldns-agent-writeback` on
 cPanel). To stop: set the line back to `no`, disable the units, restart the agent.
 
 ## Withdrawn versions

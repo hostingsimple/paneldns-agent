@@ -17,12 +17,24 @@ import (
 	"github.com/hostingsimple/paneldns-agent/internal/host"
 	"github.com/hostingsimple/paneldns-agent/internal/protocol"
 	"github.com/hostingsimple/paneldns-agent/internal/writeback"
+	"github.com/hostingsimple/paneldns-agent/internal/zonefile"
 )
 
 func rootSeams(t *testing.T, panel string) {
 	t.Helper()
-	oldEUID, oldPanel, oldIDs, oldRun := geteuid, panelName, lookupAgentIDs, runWHMAPI1
-	t.Cleanup(func() { geteuid, panelName, lookupAgentIDs, runWHMAPI1 = oldEUID, oldPanel, oldIDs, oldRun })
+	oldEUID, oldPanel, oldIDs, oldRun, oldRead := geteuid, panelName, lookupAgentIDs, runWHMAPI1, helperZoneReader
+	t.Cleanup(func() {
+		geteuid, panelName, lookupAgentIDs, runWHMAPI1, helperZoneReader = oldEUID, oldPanel, oldIDs, oldRun, oldRead
+	})
+	// The helper reads zones as the agent user through systemd-run (D-44);
+	// the tests read in process, as read-zone itself does.
+	helperZoneReader = func(cfg config.Config, _ string) func(context.Context, string) (*zonefile.Canonical, error) {
+		src, err := newSource(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return zoneReader(src)
+	}
 	geteuid = func() int { return 0 }
 	panelName = func() string { return panel }
 	lookupAgentIDs = func() (int, int, error) { return -1, -1, nil }
@@ -309,6 +321,16 @@ func TestRootHelperUnitsOnSystemd239(t *testing.T) {
 	for k, v := range map[string]string{
 		"User": "root", "ExecStart": "/usr/bin/paneldns-agent apply-writebacks", "NoNewPrivileges": "yes",
 		"IPAddressDeny": "any", "IPAddressAllow": "localhost",
+		// D-42's measurement on cPanel & WHM 11.138: whmapi1 hands the edit to
+		// dnsadmin over its socket and writes nothing it needs, so the file
+		// system is read-only but for the spool, and the helper keeps only
+		// what taking the agent's spool and leaving its results needs.
+		"ProtectSystem": "strict", "ReadWritePaths": "/var/lib/paneldns-agent",
+		"ReadOnlyPaths":         "-/var/lib/paneldns-agent/accounts",
+		"CapabilityBoundingSet": "CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN", "AmbientCapabilities": "",
+		"PrivateTmp": "yes", "PrivateDevices": "yes", "ProtectHome": "yes",
+		"RestrictAddressFamilies": "AF_UNIX AF_INET AF_INET6", "SystemCallFilter": "@system-service",
+		"RestrictSUIDSGID": "yes", "RestrictNamespaces": "yes", "MemoryDenyWriteExecute": "yes",
 	} {
 		if len(wb[k]) != 1 || wb[k][0] != v {
 			t.Errorf("writeback: %s=%q, want %q", k, wb[k], v)

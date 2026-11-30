@@ -104,6 +104,14 @@ including the canonical zone text and content hash, in [`docs/PROTOCOL.md`](docs
   mask or widening anyone else's access. It runs with `CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID`
   only, no network and no `AF_UNIX`, and writes only to the planned paths; see
   [`packaging/systemd/paneldns-agent-acl.service`](packaging/systemd/paneldns-agent-acl.service).
+- The optional root helpers are as narrow: `export-accounts` (`ACCOUNT_EMAILS=yes`) has
+  `CAP_DAC_READ_SEARCH` only and no network; `apply-writebacks` (cPanel, `WRITEBACK=yes`) runs
+  `whmapi1` with every value percent-encoded, on a read-only system but for the agent's spool,
+  with `CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH` only, and has the zone it checks read by the
+  agent user in the agent's own sandbox, never as root
+  ([`docs/DECISIONS.md`](docs/DECISIONS.md) D-36, D-42, D-44). Root never follows a link in the
+  agent's state directory, and what the agent and its helpers create there gets exactly its mode,
+  whatever default ACL is above it.
 
 ## Owners
 
