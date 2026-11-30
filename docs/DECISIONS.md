@@ -1245,7 +1245,9 @@ replaces D-41's view that the write-back spool needed nothing more.
 - **Children run as the agent user from a root shell** (`--check` as root, D-34; enrol's
   self-check) get a session of their own and pipes, never the caller's terminal: a process of the
   agent's uid can be taken over by the agent user, and with the root shell's terminal as its
-  controlling terminal it could push input into it.
+  controlling terminal it could push input into it. What such a child prints reaches the root
+  shell with its control characters shown as `?` (C0 but tab and newline, DEL, C1, and bytes that
+  aren't UTF-8), so it can't send the terminal escape sequences either (second review).
 - **RHEL-family repository key** (D-40). `install.sh` writes the `.repo` itself and keeps the
   verified RSA key in `/etc/pki/rpm-gpg/RPM-GPG-KEY-paneldns`; `gpgkey=` names that file, in
   `install.sh` and in the published `paneldns.repo`. dnf imports the keys `gpgkey=` names on its

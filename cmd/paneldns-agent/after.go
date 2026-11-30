@@ -97,7 +97,7 @@ func afterEnrol(o afterOptions) func(context.Context, config.Config, enrol.Detec
 			return err
 		}
 		out, err := runAsAgent(self, "--check", "--config", o.configPath, "--state-dir", o.stateDir)
-		o.out.Write(out)
+		newTermSafe(o.out).Write(out) // a child of the agent's uid: termSafe
 		if err != nil {
 			return errors.New("the self-check failed; fix the problems above, then run: systemctl enable --now paneldns-agent")
 		}

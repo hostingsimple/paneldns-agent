@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
@@ -65,20 +64,15 @@ func detach(cmd *exec.Cmd) {
 	cmd.Stdin = nil // /dev/null
 }
 
-// copied hides an *os.File behind a plain io.Writer, so exec hands the
-// child a pipe and copies from it instead of passing the file's descriptor.
-type copied struct{ w io.Writer }
-
-func (c copied) Write(p []byte) (int, error) { return c.w.Write(p) }
-
+// pipeTo is where a child's output goes: never w's descriptor itself (an
+// *os.File, the admin's terminal), since termSafe is a plain io.Writer, so
+// exec hands the child a pipe and copies from it; and with the control
+// characters a terminal acts on made visible on the way (termSafe).
 func pipeTo(w io.Writer) io.Writer {
 	if w == nil {
 		return nil
 	}
-	if _, ok := w.(*os.File); ok {
-		return copied{w}
-	}
-	return w
+	return newTermSafe(w)
 }
 
 // runAsAgent runs a command as the agent user, so --check sees exactly

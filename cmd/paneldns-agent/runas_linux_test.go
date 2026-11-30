@@ -40,3 +40,23 @@ func TestAgentChildDetached(t *testing.T) {
 		t.Errorf("child's stdout is %s, want a pipe: it got the caller's descriptor", f[2])
 	}
 }
+
+// TestAgentChildOutputCleaned: escape sequences a child of the agent's uid
+// prints (it may be compromised; its text comes from zones and PanelDNS)
+// never reach the caller's terminal as such.
+func TestAgentChildOutputCleaned(t *testing.T) {
+	out, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	cmd := exec.Command("/bin/sh", "-c", `printf 'ok \033]52;c;aGk=\007 \033[2J done\n'`)
+	detach(cmd)
+	if code, err := runDetached(cmd, out, out); err != nil || code != 0 {
+		t.Fatalf("run: %d %v", code, err)
+	}
+	b, _ := os.ReadFile(out.Name())
+	if strings.ContainsAny(string(b), "\x1b\x07") || string(b) != "ok ?]52;c;aGk=? ?[2J done\n" {
+		t.Errorf("child output reached the caller as %q", b)
+	}
+}
