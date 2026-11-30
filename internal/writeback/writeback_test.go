@@ -339,7 +339,7 @@ func TestCPanelCalls(t *testing.T) {
 	if _, err := cp.Apply(ctx, edit("create", nil, &protocol.WritebackRecord{Name: "@", Type: "TXT", Content: "hello world", TTL: 300})); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{WHMAPI1, "--output=json", "addzonerecord", "domain=mapped.example", "name=mapped.example.", "class=IN", "ttl=300", "type=TXT", `txtdata="hello world"`}
+	want := []string{WHMAPI1, "--output=json", "addzonerecord", "domain=mapped.example", "name=mapped.example.", "class=IN", "ttl=300", "type=TXT", "txtdata=%22hello%20world%22"}
 	if strings.Join(calls[0], "|") != strings.Join(want, "|") {
 		t.Fatalf("create argv %q", calls[0])
 	}

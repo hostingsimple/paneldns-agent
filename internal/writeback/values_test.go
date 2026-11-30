@@ -67,50 +67,83 @@ func TestAbsoluteNamesCheckedLikeRelative(t *testing.T) {
 	}
 }
 
-// Review M-2: whmapi1 URI-decodes its key=value arguments. Every value is
-// passed so that decoding gives back exactly the checked value: "%" and
-// "+" are encoded, so "%22", "%5C" or "%0A" in a TXT value arrive as
-// those three characters, never as a quote, a backslash or a newline.
+// whmapi1Params is what whmapi1 makes of its arguments, as measured on
+// cPanel & WHM 11.138 (D-42): they are joined into one query string, split
+// at "&", and each key and value URI-decoded ("+" is a space); the first of
+// a repeated key wins.
+func whmapi1Params(t *testing.T, args []string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, pair := range strings.Split(strings.Join(args, "&"), "&") {
+		k, v, _ := strings.Cut(pair, "=")
+		dk, err := url.QueryUnescape(k)
+		if err != nil {
+			t.Fatalf("key %q doesn't decode: %v", k, err)
+		}
+		dv, err := url.QueryUnescape(v)
+		if err != nil {
+			t.Fatalf("value %q doesn't decode: %v", v, err)
+		}
+		if _, ok := out[dk]; !ok {
+			out[dk] = dv
+		}
+	}
+	return out
+}
+
+// Review M-2, confirmed on the lab DNSOnly box: whmapi1 URI-decodes its
+// key=value arguments and splits them at "&". Every value is passed so that
+// whmapi1 gets back exactly the checked value and nothing else: "%22",
+// "%5C" or "%0A" arrive as those three characters, "+" stays a plus, and
+// an "&" in a TXT or CAA value can't start an argument of its own (with
+// "&type=NS" it did, before every byte but the unreserved ones was
+// encoded).
 func TestWHMAPI1ValuesSurviveDecoding(t *testing.T) {
 	var argv []string
 	cp := CPanel{Run: func(_ context.Context, a []string) ([]byte, error) {
 		argv = a
 		return []byte(`{"metadata":{"result":1}}`), nil
 	}}
-	text := `v=spf1 +all %22%22 %5C %0A 100%`
-	w := edit("create", nil, &protocol.WritebackRecord{Name: "t", Type: "TXT", Content: text, TTL: 300})
-	if f := Check(w, time.Now()); f != nil {
-		t.Fatal(f)
-	}
-	if _, err := cp.Apply(context.Background(), w); err != nil {
-		t.Fatal(err)
-	}
-	var txt string
-	for _, a := range argv {
-		if v, ok := strings.CutPrefix(a, "txtdata="); ok {
-			txt = v
+	for _, tc := range []struct {
+		typ, content, key, want string
+	}{
+		{"TXT", `v=spf1 +all %22%22 %5C %0A 100% a"b ;x`, "txtdata", ""},
+		{"TXT", `x&type=NS&nsdname=evil.example.&line=1`, "txtdata", ""},
+		{"TXT", "café = 1 # 2 ' ~", "txtdata", ""},
+		{"TXT", strings.Repeat("a+b%c&d=e ", 40), "txtdata", ""},
+		{"CAA", `0 iodef "mailto:a@b.example?x=1&type=NS"`, "value", "mailto:a@b.example?x=1&type=NS"},
+		{"CAA", `0 issue "letsencrypt.org; validationmethods=dns-01"`, "value", "letsencrypt.org; validationmethods=dns-01"},
+	} {
+		w := edit("create", nil, &protocol.WritebackRecord{Name: "t", Type: tc.typ, Content: tc.content, TTL: 300})
+		if f := Check(w, time.Now()); f != nil {
+			t.Fatalf("%q: %v", tc.content, f)
 		}
-	}
-	if txt == "" {
-		t.Fatalf("no txtdata in %q", argv)
-	}
-	// What whmapi1's decoding (form-style: "+" is a space) makes of it.
-	got, err := url.QueryUnescape(txt)
-	if err != nil {
-		t.Fatalf("txtdata %q doesn't decode: %v", txt, err)
-	}
-	if want := QuoteTXT(text); got != want {
-		t.Fatalf("decoded txtdata %q, want %q", got, want)
-	}
-	if strings.ContainsAny(got[1:len(got)-1], "\n\\") || strings.Count(got, `"`) != 2 {
-		t.Fatalf("decoded txtdata carries a quote, backslash or newline: %q", got)
-	}
-	// A value with neither "%" nor "+" is passed unchanged.
-	w = edit("create", nil, &protocol.WritebackRecord{Name: "t", Type: "TXT", Content: "v=spf1 a -all", TTL: 300})
-	cp.Apply(context.Background(), w)
-	for _, a := range argv {
-		if strings.HasPrefix(a, "txtdata=") && a != `txtdata="v=spf1 a -all"` {
-			t.Fatalf("plain value changed: %s", a)
+		if _, err := cp.Apply(context.Background(), w); err != nil {
+			t.Fatal(err)
+		}
+		if len(argv) < 3 || argv[2] != "addzonerecord" {
+			t.Fatalf("argv %q", argv)
+		}
+		for _, a := range argv[3:] {
+			k, v, _ := strings.Cut(a, "=")
+			if strings.Trim(k, "abcdefghijklmnopqrstuvwxyz") != "" || strings.Trim(v, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~%") != "" {
+				t.Fatalf("argument %q is not key=percent-encoded value", a)
+			}
+		}
+		got := whmapi1Params(t, argv[3:])
+		want := map[string]string{"domain": "mapped.example", "name": "t.mapped.example.", "class": "IN", "ttl": "300", "type": tc.typ}
+		if tc.typ == "TXT" {
+			want["txtdata"] = QuoteTXT(tc.content)
+		} else {
+			want["flag"], want["tag"], want["value"] = "0", strings.Fields(tc.content)[1], tc.want
+		}
+		if len(got) != len(want) {
+			t.Fatalf("%q: whmapi1 would see %d parameters %q, want %q", tc.content, len(got), got, want)
+		}
+		for k, v := range want {
+			if got[k] != v {
+				t.Fatalf("%q: whmapi1 would see %s=%q, want %q", tc.content, k, got[k], v)
+			}
 		}
 	}
 }
