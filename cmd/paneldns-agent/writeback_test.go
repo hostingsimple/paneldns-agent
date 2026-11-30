@@ -326,7 +326,7 @@ func TestRootHelperUnitsOnSystemd239(t *testing.T) {
 		// system is read-only but for the spool, and the helper keeps only
 		// what taking the agent's spool and leaving its results needs.
 		"ProtectSystem": "strict", "ReadWritePaths": "/var/lib/paneldns-agent",
-		"ReadOnlyPaths": "-/var/lib/paneldns-agent/accounts",
+		"ReadOnlyPaths":         "-/var/lib/paneldns-agent/accounts",
 		"CapabilityBoundingSet": "CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN", "AmbientCapabilities": "",
 		"PrivateTmp": "yes", "PrivateDevices": "yes", "ProtectHome": "yes",
 		"RestrictAddressFamilies": "AF_UNIX AF_INET AF_INET6", "SystemCallFilter": "@system-service",
