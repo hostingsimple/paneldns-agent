@@ -6,6 +6,22 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+Hardening from a second review of the root helpers.
+
+### Security
+
+- **The accounts helper writes its export by descriptor (D-42).** `export-accounts` now opens the
+  state directory and `accounts/` without following links, checks `accounts/` on its descriptor
+  (a directory root owns that nobody else can write), and creates, renames and (with
+  `ACCOUNT_EMAILS=no`) removes the export relative to it, as the write-back helper already does.
+  A link the agent user puts at `accounts/` while the helper runs, including one swapped in
+  after the check, is never followed; a missing `accounts/` made by a run by hand gets its group
+  and mode only while it is still the directory root made.
+- **What the agent-user child prints to a root shell is filtered.** `--check` run as root and
+  enrol's self-check show control characters from their agent-user child (C0 but tab and
+  newline, DEL, C1, and bytes that aren't UTF-8) as `?`, so zone names, file errors and reasons
+  PanelDNS sent can't carry terminal escape sequences into the admin's terminal.
+
 ## [0.1.11] - 2026-11-29
 
 0.1.9 and 0.1.10 are withdrawn; upgrade to 0.1.11. Security hardening of the root helpers and of
