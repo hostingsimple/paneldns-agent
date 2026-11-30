@@ -34,6 +34,10 @@ var (
 	// agentHomeDropIn makes home directories readable when zone data lives
 	// there (HestiaCP), instead of hidden (review A-12).
 	agentHomeDropIn = "/etc/systemd/system/paneldns-agent.service.d/20-paneldns-home.conf"
+	// agentKeyConfDropIn makes named's config files that hold a key
+	// inaccessible to the agent (D-45): it never reads them, and stock Plesk
+	// writes its rndc key in a named.conf every local user can read.
+	agentKeyConfDropIn = "/etc/systemd/system/paneldns-agent.service.d/30-paneldns-named-keys.conf"
 )
 
 // deniedNets mirrors IPAddressDeny= in packaging/systemd/paneldns-agent.service
@@ -133,9 +137,24 @@ func prefixes(addrs []string) []netip.Prefix {
 }
 
 // agentDropIns renders the agent unit's drop-ins for this server; "" means
-// the file should not exist.
-func agentDropIns(allow []string, home bool) map[string]string {
-	out := map[string]string{agentNetDropIn: "", agentHomeDropIn: ""}
+// the file should not exist. keyConf is what to make inaccessible for
+// named's config files that hold a key (ACLPlan.Inaccessible).
+func agentDropIns(allow []string, home bool, keyConf []string) map[string]string {
+	out := map[string]string{agentNetDropIn: "", agentHomeDropIn: "", agentKeyConfDropIn: ""}
+	var inaccessible []string
+	for _, f := range keyConf {
+		if enrol.UnitSafe(f) {
+			inaccessible = append(inaccessible, "-"+f)
+		}
+	}
+	if len(inaccessible) > 0 {
+		out[agentKeyConfDropIn] = "# Written by paneldns-agent (enrol, update-units, or fix-acls run by hand as root);\n" +
+			"# it rewrites this file. Local changes go in another file in this directory.\n" +
+			"# named's config files that hold a key. The agent never reads named.conf (a root\n" +
+			"# helper gives it the zone list, docs/DECISIONS.md D-45); this keeps it from them\n" +
+			"# even where their mode lets every local user read them.\n" +
+			"[Service]\nInaccessiblePaths=" + strings.Join(inaccessible, " ") + "\n"
+	}
 	if len(allow) > 0 {
 		out[agentNetDropIn] = "# Written by paneldns-agent (enrol, update-units, or fix-acls run by hand as root);\n" +
 			"# it rewrites this file. Local changes go in another file in this directory.\n" +
@@ -249,7 +268,7 @@ func updateUnits(cfg config.Config, plan *enrol.ACLPlan, out io.Writer, reload b
 			return fmt.Errorf("working out read access: %w", err)
 		}
 	}
-	changed, err := syncAgentUnits(agentDropIns(networkAllow(cfg), planHome(plan)), out)
+	changed, err := syncAgentUnits(agentDropIns(networkAllow(cfg), planHome(plan), plan.Inaccessible), out)
 	if err != nil {
 		return err
 	}
@@ -258,7 +277,20 @@ func updateUnits(cfg config.Config, plan *enrol.ACLPlan, out io.Writer, reload b
 	if err != nil {
 		return err
 	}
-	if !reload || !(changed || wchanged) || !unitsSupported {
+	// The zone list helper's watch list (D-45), from named.conf as root
+	// reads it now. A list that can't be made leaves the drop-ins as they are.
+	zw, zok := enrol.ZoneWatch{}, true
+	if cfg.ZoneSource == config.SourceBIND {
+		lst := buildZoneList(cfg)
+		zw, zok = enrol.PlanZoneWatch(lst), lst.Error == ""
+	}
+	zchanged := false
+	if zok {
+		if zchanged, err = syncZoneUnits(zw, false, exportOptions{out: out}); err != nil {
+			return err
+		}
+	}
+	if !reload || !(changed || wchanged || zchanged) || !unitsSupported {
 		return nil
 	}
 	if b, err := runSystemctl("daemon-reload"); err != nil {
@@ -268,9 +300,15 @@ func updateUnits(cfg config.Config, plan *enrol.ACLPlan, out io.Writer, reload b
 	if changed {
 		fmt.Fprintln(out, "The agent picks the new drop-ins up when it restarts: systemctl try-restart paneldns-agent")
 	}
-	if wchanged {
-		if b, err := runSystemctl("try-restart", enrol.ACLPathUnit); err != nil {
-			fmt.Fprintf(out, "warning: systemctl try-restart %s: %v: %s\n", enrol.ACLPathUnit, err, strings.TrimSpace(string(b)))
+	for _, u := range []struct {
+		unit    string
+		changed bool
+	}{{enrol.ACLPathUnit, wchanged}, {enrol.ZonesPathUnit, zchanged}} {
+		if !u.changed {
+			continue
+		}
+		if b, err := runSystemctl("try-restart", u.unit); err != nil {
+			fmt.Fprintf(out, "warning: systemctl try-restart %s: %v: %s\n", u.unit, err, strings.TrimSpace(string(b)))
 		}
 	}
 	return nil

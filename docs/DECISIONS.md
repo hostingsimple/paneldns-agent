@@ -21,7 +21,8 @@ agent must not be able to read rndc or TSIG key files at all, and those are norm
 with `include "/etc/rndc.key";`. Run as the unprivileged agent, `named-checkconf` stops with
 "permission denied" on that include, so on a correctly hardened server it would always fail.
 
-The agent therefore parses named.conf itself (`internal/namedconf`): the full statement grammar,
+(Since D-45 it is root's helper, `export-zones`, that runs this parser; the agent reads the zone
+list it writes.) The agent therefore parses named.conf itself (`internal/namedconf`): the full statement grammar,
 the three comment styles, `include` (also with glob patterns) at any level, views. The parser
 also reads `named-checkconf -p` output, which is a subset. An include that can't be read because
 of **permission denied** is skipped quietly and listed by `--check`; any other unreadable include
@@ -180,7 +181,18 @@ linking into `/var/named/run-root` or `/var/named/chroot`) → BIND with `CHROOT
 `/usr/local/etc/namedb/named.conf` → BIND; else a `pdns.conf` with `api=yes` and a plain
 `api-key` on a loopback (or wildcard) `webserver-address` → `powerdns-api`, the key copied to
 `pdns-api-key` (0600). A hashed PowerDNS API key can't be copied, so enrol stops and says what
-to do. The Plesk chroot detection is unverified until tried on a Plesk server.
+to do.
+
+**Plesk** (measured on Plesk Obsidian 18.0.82.5, Debian 12, 2026-11-30). named runs as
+`named -t /var/named/run-root -c /etc/named.conf -u bind`; `/etc/named.conf` and `/etc/rndc.conf`
+are root's links into the chroot, so the link rule above finds `CHROOT=/var/named/run-root`.
+Without the link, enrol now takes the chroot from the running named's `-t` and reads its `-c` (or
+the `named -V` default) inside it; before, it fell through to Debian's unused
+`/etc/bind/named.conf`. Plesk writes the rndc key inline in named.conf (mode 0644, and the same
+secret in `rndc.conf`, 0644). Up to 0.1.13 enrol refused that until the key was moved into a
+key-only include inside the chroot (D-22; Plesk kept such an include through domain changes, DNS
+setting changes and `plesk repair dns`). Since D-45 the agent never reads named.conf, and Plesk's
+stock named.conf enrols as it is.
 
 **Reading pdns.conf as PowerDNS does** (`ArgvMap::parseFile` and `mustDo` in PowerDNS's
 `arguments.cc`). A line ending in `\` continues on the next; a `#` at the start of a line or after
@@ -281,6 +293,7 @@ key stays unreadable.
 
 ## D-22 Read ACLs (7.1 step 3, 7.9)
 
+(Since D-45 nothing is granted on named.conf or its includes: root reads them for the agent.)
 Enrol (as root) grants, with `setfacl`, `u:paneldns-agent:r` on named.conf, on every readable
 include except files holding only `key`/`tsig-keygen` statements, on every zone file, existing
 journal and the owner file; `u:paneldns-agent:rx` plus the default ACL `u:paneldns-agent:r` on
@@ -349,6 +362,9 @@ agent must pass through. Not covered: keys kept in named's working directory, th
 `key-directory` is set, are found only by name, as in any zone directory; a `key-store` directory
 (BIND 9.20 `dnssec-policy`) is not read. A key created in a zone-only directory inherits the entry
 until the watcher's next run strips it (named writes `K*.private` 0600, so that entry is masked).
+
+**Superseded by D-45** (2026-11-30): the agent no longer reads named.conf or its includes and
+gets no ACL on them; root writes it a zone list. The two paragraphs below are the 0.1.13 rule.
 
 **Inline keys are refused** (owner decision, 2026-11-20; it replaced a warning). A `key` (or
 `tsig-keygen`) statement, at top level or directly inside a `view`, in the main named.conf or in
@@ -683,7 +699,10 @@ on the server and already trusted with every zone.
   `conflict` when the set changed.
 - **What is served comes from the push.** The panel rewrites its zone; the agent's normal change
   detection pushes it.
-- **Per panel.** A PowerDNS API source (plain PowerDNS, CyberPanel): one RRset `REPLACE` through
+- **Per panel.** (Superseded for PowerDNS by D-47: CyberPanel's edits go through its own CLI from
+  the root helper, as cPanel's, and nothing writes through the PowerDNS API; a PowerDNS server
+  without a panel answers `unsupported`.) A PowerDNS API source (plain PowerDNS, CyberPanel): one
+  RRset `REPLACE` through
   the loopback API the agent already reads with its key, as the agent user. cPanel: WHM API 1's
   `addzonerecord` / `editzonerecord` / `removezonerecord` (line from `dumpzone`), which need
   root. The agent stays non-root (D-30): it spools the checked edit to
@@ -696,7 +715,8 @@ on the server and already trusted with every zone.
   before the call, as PanelDNS's cPanel driver does.
 - **Not in this version:** DirectAdmin (its DNS API needs a login key the agent would hold),
   ISPConfig, Plesk, Virtualmin, HestiaCP, plain BIND (no panel to write to). They answer
-  `unsupported`.
+  `unsupported`, before any other check: these panels have no owner file, so the owner check
+  would answer `not_owner` first (measured on Plesk, 2026-11-30).
 
 **Residual risk.** With `WRITEBACK=yes`, a compromised PanelDNS can change records (not SOA or NS)
 of panel-owned zones on that server within the caps. It already serves those zones live, so it
@@ -1512,3 +1532,386 @@ through its narrowed unit, reading the zone with `read-zone`.
 compromised agent can make a conflict look absent. That check protects panel edits from being
 overwritten by PanelDNS, not the server from the agent, and the agent already decides what it
 spools (D-36, the first review's I-4).
+
+## D-45 Root reads named.conf; the agent reads a zone list (D-02, D-14, D-18, D-22, D-30, D-42)
+
+**Question** (owner, 2026-11-30). Stock Plesk writes its rndc key inline in named.conf (D-18),
+and D-22 refused that at enrolment because the agent user read named.conf through an ACL, so the
+admin had to move the key into a file of its own before enrolling. Instead of refusing (or
+warning), have root read named.conf and give the agent only what it needs, on every panel.
+
+**Decision.** The agent never reads named.conf or its includes. Root does, and writes a zone
+list the agent reads instead (`internal/zonelist`):
+
+- **What the list holds.** What the BIND source used from named.conf and nothing else: the view
+  read (`VIEW`, else the D-08 rule) and the views there are; named's directory and pid file; per
+  primary zone of that view (file order) its name, zone file, journal, `check-names`, integrity
+  mode, `masterfile-format` and the config file declaring it; the number of other zones skipped
+  and the zones only in other views; the config files read, the include patterns, and any include
+  root couldn't read (path and error, for D-14). Paths are host paths, the chroot applied (D-05).
+  The type has no field that could hold a key, a secret, `controls` or any other statement. The
+  config values it was made for (`ZONES_FILE`, `CHROOT`, `VIEW`) are in it too. A named.conf
+  root can't read or parse gives a list with `error` set and no zones; more than 1,000,000 zones
+  or 64 MB of list is such an error, never a cut list. The same named.conf always gives the same
+  bytes.
+- **Where.** `/var/lib/paneldns-agent/zonelist/zones.json`, as the account email export (D-41,
+  D-42): the directory `root:paneldns-agent` 0750, made by the package (`prepare-state` and an
+  nfpm directory entry), the file 0640. The helper opens the state directory and `zonelist/`
+  without following a link, requires `zonelist/` to be root's and writable by nobody else,
+  compares the current file (a regular file root owns, one link, the expected mode and group) and
+  writes only when the bytes differ: a new file (`O_EXCL`, exact mode, no inherited ACL), its
+  group set on its descriptor, renamed into place. A link at either name is replaced, never
+  followed.
+- **Who writes it.** `paneldns-agent export-zones` (root; refused otherwise) reads named.conf with
+  the reader enrol's ACL plan uses (regular files only, without blocking, 32 MB a file, 1,000
+  files and 64 MB through includes). `paneldns-agent-zones.service` runs it with `--settle 2s
+  --no-units`: it waits, writes, and passes again while the list keeps changing (at most five
+  passes), since events that arrive while a oneshot runs merge into that run. Its sandbox:
+  `CAP_DAC_READ_SEARCH` only (named.conf is often 0640 `root:named`), `Group=paneldns-agent` (no
+  `CAP_CHOWN`), `ProtectSystem=strict` with only `-/var/lib/paneldns-agent/zonelist` writable,
+  `ProtectHome=yes` (`read-only` by drop-in where a config file is under `/home`), no network,
+  `RestrictAddressFamilies=AF_INET` then `none` (D-38: no `AF_UNIX`, so no systemd), and the
+  usual kernel and system call filters. Not `StateDirectory=` (D-42). With another
+  `ZONE_SOURCE` it removes the list.
+- **When.** `paneldns-agent-zones.path` watches `/etc/paneldns-agent.conf` and, from a drop-in,
+  the directories of named.conf and of every include (also where a link among them leads, and the
+  directory of each include pattern); `paneldns-agent-zones.timer` runs the helper every ten
+  minutes as a safety net; enrol runs it once, as root, before the self-check. The drop-in is
+  written by enrol, `update-units` and `export-zones` run by hand; the service itself, with
+  `--no-units`, only logs that it is out of date. Enrol enables both units on a BIND server
+  (`--no-start` prints the command instead).
+- **The agent** (`run`, `--check`, `read-zone`) takes its BIND zones from the list
+  (`source.BIND.ZoneList`). It reads at most 64 MB, a regular file only, refuses unknown fields,
+  another format, data after the list, relative paths and option values `named-compilezone`
+  doesn't take (they become its arguments), and a list made for other `ZONES_FILE`, `CHROOT` or
+  `VIEW` values (until the helper ran after the config changed). A missing list, or one with
+  `error`, fails the listing, so D-14 (a) holds: no inventory and no deletions from it. Zone files
+  are still read by the agent itself, through the D-22 ACLs, exactly as before; their
+  fingerprints, `$INCLUDE` checks and `named-compilezone` runs are unchanged.
+- **ACLs.** The plan no longer grants anything on named.conf or its includes; they are all in
+  `Skipped`, so `fix-acls` strips the agent's entry from them (with `setfacl -n -x`). The ACL
+  watcher still watches their directories, so a zone file written before the zone is declared is
+  planned after named.conf changes, but no longer has them in `ReadWritePaths=`. A zone whose file
+  is named.conf or an include, or that `$INCLUDE`s one, is refused rather than made readable: the
+  agent must never need a file of named's configuration.
+- **The inline-key refusal is gone** (enrol, the ACL plan, `--check`). Enrol parses named.conf
+  as root before contacting PanelDNS (an unparsable one still stops it) and prints one line naming
+  the key statements, which no longer matter to the agent.
+- **Keys the mode gives everyone.** No ACL takes away what the "other" bits give, and Plesk's
+  named.conf is 0644, so the agent user can read the key outside its unit as any local user can
+  (measured; so can `rndc.conf`, also 0644). The agent's unit gets a drop-in,
+  `30-paneldns-named-keys.conf`, with `InaccessiblePaths=` for named's config files that hold a
+  key (`ACLPlan.Inaccessible`): the file's directory when it is inside the chroot and holds
+  nothing the agent reads (no planned file, zone or traversed directory in or below it, not
+  named's directory), else the file. *Measured on Plesk*: a mount on the file itself lasted only
+  until Plesk's next DNS change. Creating a domain rewrote named.conf (the same inode number
+  afterwards), and the running service's mount was gone within 3 seconds: its probe read the
+  file. So a file-level mount protects a running agent only until the panel replaces the file; a
+  mount on the directory (`/var/named/run-root/etc`) doesn't depend on the files in it. Outside a
+  chroot the directory is `/etc` or the like, which holds what every process needs, so only the
+  file is hidden there. The ACL plan warns about such a file, saying to make it 0640 with named's
+  group (`chmod o-r` alone would stop named re-reading it on a reload where the file is
+  `root:root`). The unit also makes the chrooted `rndc.conf` paths inaccessible (`/etc/rndc.conf`
+  is Plesk's link to one).
+- **Upgrade** (no re-enrolment). On an enrolled server postinstall runs, before restarting the
+  agent: `export-zones --if-enrolled --no-units` (the list), `fix-acls --strip-only --no-units`
+  (only takes the agent's entries away, so it adds nothing on a server enrolled with `--no-acl`),
+  and `update-units` (the zone helper's watch list and the key drop-in); then, where the agent is
+  enabled and a zone list was written (a BIND source), it enables and starts
+  `paneldns-agent-zones.path` and `.timer`. Removal disables them and deletes their drop-ins and
+  the key drop-in. **Downgrade** to 0.1.13 or earlier needs `fix-acls` by hand (those versions
+  read named.conf themselves), and they refuse a named.conf with a key.
+
+**Alternatives.** Letting the ACL watcher write the list: it already runs as root on named.conf
+changes, but it needs `CAP_FOWNER` and `CAP_FSETID` and writes named's files, and it isn't
+enabled with `--no-acl`; the list needs neither. A list under root's `/var/lib` (a
+`StateDirectory=` of the helper's own) would avoid the agent-owned parent altogether, but the
+accounts export already has the checked pattern, the agent's unit already mounts its sibling
+read-only, and purge already removes the state directory. Passing the agent a filtered
+named.conf would keep the agent parsing a file root rewrote, with every statement but keys; the
+list is smaller and has nothing to filter.
+
+**Tests.** `internal/zonelist`: the list from Plesk's real named.conf (inline key, `controls`), a
+cPanel-style one with a key-only include, a key inside a view, `named-checkconf -p` output and a
+DirectAdmin-style include with a key and zones holds no secret, key name, algorithm or `controls`
+and no field but its own; views (default rule and `VIEW`), zones only in other views, chroot
+paths, journals, formats, includes, patterns and an unreadable include survive the round trip;
+errors give no zones; the same input gives the same bytes; `Parse` refusals; the zone cap. Linux:
+modes under `UMask=0077`, an unchanged list not rewritten (same inode), a `zonelist/` the agent
+user owns, writable by others, a file or a link, or a link as the state directory, refused and the
+link's target untouched; links at the file and temporary names replaced; the directory swapped
+for a link after the check or after it was made; `Remove` likewise; a FIFO at the list refused by
+the agent's read. `internal/source`: the agent lists from the list with named.conf and the key
+unreadable, reads the zone, and refuses a list made for another config, an error list and a
+missing one. `internal/enrol`: no config file among the grants, all of them stripped, keys
+accepted everywhere and listed, config files used as zone data refused, enrol going on to
+PanelDNS with an inline key but not with an unparsable named.conf, `--strip-only` removing without
+granting, the inaccessible paths per layout. `cmd`: `export-zones` from Plesk's tree (no secret in
+the list, unchanged not rewritten, a new zone listed, an unparsable named.conf, another source,
+non-root), `--no-units`, a foreign `zonelist/`, the units, `.goreleaser.yaml` and the maintainer
+scripts agreeing, and `update-units` writing both drop-ins. CI: `test-service.sh` (EL8, EL9)
+starts the helper without a named.conf (its own error, not a sandbox failure) and with one holding
+an inline key (the list's owner and modes, no key material, the agent user reads it but not
+named.conf, can't write it or create files beside it); the path unit adds and drops a zone; an
+upgrade of an enrolled server writes the list, removes the agent's ACL on named.conf, enables the
+units and writes the key drop-in; the agent's sandbox can't read a 0644 named.conf through that
+drop-in; and the helper's sandbox probe shows `CapBnd 0000000000000004`, only `zonelist/`
+writable, named.conf readable and no `AF_UNIX`. The integration workflow's ACL-only test reads the
+zones from the list as the agent user with named.conf and the rndc key unreadable, and a step runs
+the helper's units against a named.conf.
+
+**Residual risk.** On a server whose named.conf (or an include) holding a key is readable by
+everyone and lives outside a chroot, the agent's unit hides only the file, until the panel
+replaces it; outside its unit the agent user reads it like any local user. That is the panel's
+mode, which enrol and `fix-acls` report. The list lags named.conf by the settle time (about four
+seconds measured on Plesk), or up to ten minutes for a change the path unit doesn't watch (an
+include moved to a new directory): a new zone is synced late, and a removed one keeps its last
+content at PanelDNS meanwhile, never counted as deleted early.
+
+## D-46 Settle window for zone files; PowerDNS zones re-read without a serial change (D-11, D-14, D-36)
+
+**Question** (lab regression, 2026-11-30). Two panels change a zone in ways the D-11
+fingerprint handles badly.
+
+- *HestiaCP writes zone files in place, a record at a time.* `update_domain_zone`
+  (`/usr/local/hestia/func/domain.sh`, about line 579) truncates the file with `> "$zn_conf"`
+  and appends one record per loop iteration; an edit of a 23-record zone took 7.3 s. The engine
+  saw the fingerprint (size and mtime) change and read at once: in 60 `read-zone` calls during a
+  `v-add-dns-record`, 50 read the old complete zone, 7 failed in named-compilezone ("has no NS
+  records") and 3 were *accepted* with only the SOA and one NS (already carrying the new serial),
+  which would have been pushed and served without the zone's A, MX and TXT records until the next
+  change.
+- *CyberPanel never bumps the SOA serial.* The PowerDNS API source's fingerprint was
+  `s=<serial>;e=<edited_serial>` only; CyberPanel's record add and delete write PowerDNS's
+  database directly and left both at 1, so its edits waited for the next RESYNC (6 hours).
+
+**Decision.**
+
+- **Settle window (BIND).** A zone whose file, journal or any file it `$INCLUDE`s was changed
+  less than `ZONE_SETTLE` seconds ago (default 3, 0 turns it off, at most 60) is not read on this
+  scan: the read answers `source.ErrUnsettled`. "Changed" is the later of mtime and ctime; ctime
+  can't be set back by a writer, so `touch -d` doesn't make a file look settled. A file time more
+  than the window in the future is a clock set back, not a write, and doesn't hold the zone. The
+  clock is injectable (`BIND.Now`).
+- **Re-stat after the read.** Whatever the window, the size, mtime, ctime, device and inode of
+  the zone file, the journal and each `$INCLUDE` are taken before the read and compared after it
+  (named-compilezone's run, or the built-in parser's); any difference, a file that appeared or
+  went away included, discards the read as `ErrUnsettled` ("changed while it was read"), also
+  when the read itself failed (the "no NS records" case). A file renamed into place has a new
+  inode and counts as a change. A zone file missing before and after is still the read error it
+  always was.
+- **What the engine does with `ErrUnsettled`.** Nothing changes for the zone: its last
+  fingerprint, hash, acknowledgement and error stay, so it is neither pushed from a half-written
+  file nor reported, and it stays in the listing, so it is never counted as deleted (D-14: a
+  deferral is not a disappearance). The next scan comes `DeferredRescan` (10 s) later instead of
+  a whole `INTERVAL`. A zone whose files keep changing for `MaxDeferral` (5 minutes, such as a
+  zone with constant dynamic updates) is reported as a read error ("its files have kept changing
+  for ...", keeping its last content at PanelDNS) and goes back to the normal interval; it is read
+  as soon as it is still for the window. A zone that needed a re-read for its push (cache miss) is
+  skipped for that cycle the same way.
+- **The write-back's conflict check** (D-36, D-44) reads through the same path. It waits for an
+  unsettled zone, looking again every second for up to 20 s; past that it answers the edit
+  `conflict` ("the zone is being changed on the panel right now; try the edit again"), never
+  checking an edit against a half-written zone. On cPanel the root helper's read is
+  `read-zone` in the agent's sandbox: `read-zone` waits the same way and marks this case with
+  `read-zone: changing:`, which the helper turns into the same conflict.
+- **PowerDNS API zones are re-read on a schedule** (`PDNS_REREAD`, seconds, default 180, 0 for
+  serial changes only, else 30 to 86,400). The PowerDNS API has no change marker other than the
+  serials: the zone object carries `serial`, `notified_serial` and `edited_serial`, and no change
+  counter, ETag or content hash
+  ([zone.html](https://doc.powerdns.com/authoritative/http-api/zone.html); GET
+  `/servers/{id}/zones` takes `dnssec=false`, which the agent sends, to make the listing "a lot
+  faster"). So the fingerprint also carries a re-read slot, `;r=<n>`, that changes once a period:
+  each zone's periods start at an offset of its own (an FNV hash of its name), so a scan re-reads
+  about `zones × INTERVAL / period` zones rather than all of them at once. A serial change is
+  still read on the next scan. The canonical hash comparison (D-11) stops a push when the re-read
+  finds nothing new, so the cost is one export (`GET .../zones/{id}/export`) and a parse per
+  re-read. With many zones the period stretches so that no more than 600 zones are re-read a
+  minute on average (1,800 zones or fewer keep 3 minutes; 10,000 zones about 17 minutes;
+  60,000 zones 100 minutes), always below RESYNC's 6 hours. Upgrading changes every PowerDNS
+  zone's fingerprint once, which only re-reads it.
+
+**Alternatives.** Fingerprinting PowerDNS zones from their RRsets (`GET .../zones/{id}` with
+`rrsets=true`) costs the same as the export it would avoid; `rrsets=false` returns no content
+marker. Waiting for HestiaCP's lock (`$HESTIA/data/queue`, or a `flock` on its user directory)
+would tie the agent to one panel's internals; the window works for any panel that writes in
+place. A longer default window would delay every edit; 3 s is ten times HestiaCP's measured gap
+between appends (0.3 s).
+
+**Tests.** `internal/source`: the window defers a just-written zone file, journal and include,
+reads after the window, ignores a clock set back, and is off at 0; a read during which the file
+changed is discarded whether named-compilezone succeeded or failed, and the next still read is
+taken; a missing zone file is still a read error; a zone file truncated and rewritten one record
+at a time by another goroutine (the test's clock, 0.3 s an append) is never read half-written.
+Linux: ctime holds a file whose mtime was set an hour back; a file renamed into place during the
+read is a change; the same goroutine rewrite on a real file with the real clock. `internal/engine`:
+an unsettled zone keeps its state, isn't pushed, reported or deleted and asks for an early
+rescan; one that never settles is reported after `MaxDeferral`; a PowerDNS zone whose serials
+stay at 1 is pushed within the period after a record is added, and re-reads that find nothing
+push nothing. `internal/source`: every zone's re-read slot changes once a period, spread over it;
+the period scales with the zone count. `cmd`: the write-back's read waits out an unsettled zone,
+answers `ErrZoneChanging` past the wait, the helper recognises `read-zone`'s marker, and Verify
+answers `conflict`.
+
+*Measured on the HestiaCP lab box* (Debian 12, 2026-11-30; a 23-record zone, edits of 8.0 to
+8.6 s with `v-add-dns-record`), with `internal/engine/panel_lab_test.go`'s `TestLabReadLoop`, which
+reads the zone as a push does (`engine.Prepare`), as the agent user, every 150 ms during the edit:
+with `ZONE_SETTLE=3`, 270 reads over four edits gave 20 accepted (all complete: the old zone
+before the edit started, or the new one with its record, 3 s after it ended), 250 put off and
+none failed; with `ZONE_SETTLE=0`, the re-read check alone, 60 reads during one edit gave 5
+accepted zones with only the SOA and one NS. HestiaCP's file is still for about 0.3 s between
+appends, far longer than a read takes, so the check after the read rarely sees a change: the
+window is what holds. `read-zone` started 1 s into an edit returned after 12 s with the complete
+new zone (the write-back's wait).
+
+**Residual risk.** A panel that pauses for longer than the window in the middle of rewriting a
+file, and writes nothing during the agent's read, can still be read half-written; 3 s is ten
+times HestiaCP's measured gap, and `ZONE_SETTLE` can be raised. A zone changed continuously
+(dynamic updates every few seconds) is read only in a quiet moment and is reported after five
+minutes. PowerDNS zones edited without a serial change reach PanelDNS within the re-read period
+(3 minutes by default, longer on servers with more than 1,800 zones), not at once.
+
+## D-47 CyberPanel's domain owners from its database; portal edits there (D-20, D-36, D-41, D-42)
+
+**Question** (owner, 2026-11-30). Make portal edits work on CyberPanel. D-36 had them answer
+`unsupported` on panels without an owner file, and CyberPanel has none: which account owns a
+domain is only in its MySQL database. And the edit must leave the records CyberPanel's own, visible
+and editable in its DNS editor.
+
+**Decision.**
+
+- **Where the owners come from.** CyberPanel 3.0 (build 10, AlmaLinux 9, measured) records an
+  account per DNS zone (PowerDNS's `domains` table, with CyberPanel's `admin_id`, set when the zone
+  is made for a website or child domain), per website (`websiteFunctions_websites.admin_id`) and
+  per child domain (through its website). Its `cyberpanel` CLI was considered first: it is
+  documented and cheap (`listWebsitesJson`, 0.6 s), but lists websites only, not child domains or
+  the zones made for them, and it runs CyberPanel's Python from `/usr/local/CyberCP`, whose
+  site-packages the `cyberpanel` user owns. The helper instead runs the server's own
+  `mysql`/`mariadb` client (found in the system directories, root-owned, D-31) as root with
+  root's option file (`/root/.my.cnf`, which CyberPanel's installer writes; `HOME=/root`, nothing
+  else from the environment), so it never reads, passes or stores a password, and asks one
+  read-only transaction (`owners.CyberPanelQuery`) for zone, website and child-domain owners. A
+  website's owner wins over its child domain's, which wins over the zone's `admin_id`: CyberPanel's
+  "modify website" changes the website's owner but not its zone's. Rows whose domain or user the
+  agent can't pass on are skipped and counted; any other output is refused, as is more than
+  1,000,000 domains or 64 MB.
+- **The export.** `paneldns-agent export-owners` (root; refused otherwise) writes the result as
+  an ordinary owner file ("domain: user", sorted, a header line) to
+  `/var/lib/paneldns-agent/owners/domainowners`, the pattern of the zone list (D-45) and the
+  account email export (D-41, D-42): `owners/` is `root:paneldns-agent` 0750, made by the package
+  (`prepare-state`, an nfpm directory entry), opened without following a link and checked on its
+  descriptor (root's, writable by nobody else); the file 0640, written as a new file (`O_EXCL`,
+  exact mode, no inherited ACL), its group set on its descriptor, renamed into place, and only
+  when its bytes change. On any other panel the helper removes the export. Its unit,
+  `paneldns-agent-owners.service`, started every five minutes by `paneldns-agent-owners.timer` and
+  once by enrol: `CAP_DAC_READ_SEARCH` only, `Group=paneldns-agent`, `ProtectSystem=strict` with
+  only `-/var/lib/paneldns-agent/owners` writable, `ProtectHome=read-only` (root's option file),
+  `PrivateNetwork=yes` and `RestrictAddressFamilies=AF_UNIX` (the client reaches MySQL by its
+  socket only), and the usual kernel and system call filters. The agent's unit has `owners/`
+  read-only. Not `StateDirectory=` (D-42).
+- **How the agent uses it.** Enrol on CyberPanel writes `OWNERS_FILE=` that path (owners.Detect),
+  runs the helper before the self-check and enables the timer (`--no-start` prints the command).
+  The agent reads it like any owner file: zones are pushed with their owner, and a portal edit's
+  owner is checked against it (D-36). The ACL plan never grants anything in the state directory,
+  so the export is read through its group, never through an ACL root set there.
+- **Portal edits on CyberPanel go through CyberPanel's own CLI, as root** (owner's decision,
+  2026-11-30, after the first version of this decision made them through the PowerDNS API and the
+  lab showed why not: below). As on cPanel (D-36, D-42), the agent checks the edit (owner gate
+  against the export, type allowlist, values, expiry, replay, caps) and spools it; the root
+  helper (`apply-writebacks`, `paneldns-agent-writeback.path`) checks everything again, keeps its
+  own replay set and caps, reads the zone as the agent user for the conflict check (D-44), and
+  makes the edit with `/usr/bin/cyberpanel` (`writeback.CyberPanel`): by its checked absolute path
+  (D-31), an argument vector, no shell, `PATH`, `HOME=/root` and a UTF-8 locale only, every value
+  one `--key=value` argument (so argparse can't take a value starting with `-` for an option).
+  CyberPanel's CLI has no edit function, so an edit is `deleteDNSRecord` then `createDNSRecord`,
+  and a create that fails or doesn't read back puts the deleted record back as CyberPanel stored
+  it. Every change is read back with `listDNSJson`: the row must hold exactly the value passed, and
+  read as the edit. The record to change or delete is found in `listDNSJson` by its canonical form
+  (CyberPanel's unquoted TXT read as one string, names without a dot as absolute, MX and SRV
+  priority from its own column); one CyberPanel doesn't list (made outside its editor) is refused.
+  The helper runs CyberPanel's own root tool: CyberPanel's Python under `/usr/local/CyberCP`, with
+  site-packages the `cyberpanel` user owns. That is CyberPanel's trust boundary, not the agent's:
+  CyberPanel runs the same code as root itself.
+- **What the CLI does, read in its source** (`cli/cyberPanel.py`, `plogical/dnsUtilities.py` on
+  CyberPanel 3.0 build 10; the commands are those of https://cyberpanel.net/docs, Command Line
+  Interface): `createDNSRecord` stores name and content exactly as given, sets CyberPanel's
+  `domainOwner_id`, bumps the SOA serial and prints `{"success": 1, ...}` (or 0 and a message;
+  the exit status is 0 either way). It adds nothing, and still prints success, when a record of the
+  same name, type and content exists, and for every type but TXT and MX when any record of that
+  name and type exists, so the helper refuses a second A, AAAA, CNAME, SRV or CAA of a name before
+  calling it (`refused_by_panel`) and treats adding a record already there as done. It picks the
+  zone itself, from the name's registrable domain (`tldextract`), not from `--domainName`: for a
+  zone below another (a `sub.example.com` zone next to `example.com`) the record would land in the
+  parent, so a create that isn't in the zone afterwards is looked for in the parent zones, removed
+  there, and refused. `deleteDNSRecord` removes one row by id; `listDNSJson` prints a JSON string
+  holding the zone's rows CyberPanel manages.
+- **Values.** The helper passes the record's canonical rdata as PowerDNS's database holds it: names
+  without the trailing dot, MX and SRV priority as `--priority`, TXT in quoted presentation form,
+  which PowerDNS parses as a zone file would. *Measured*: `"say \"hi\" now"`, `"a&b;c%d e"`,
+  `"back\\slash"`, `"caf\195\169 \226\156\147"` (UTF-8 text as escapes), `"-leading dash"`
+  and a 300-byte value as two strings were stored exactly and served by `dig` as the edit said; an
+  unquoted value is served as one string. More than 1,000 characters (CyberPanel's `content` column
+  is `varchar(1000)`) or a control character is refused as `invalid`.
+- **Why not the PowerDNS API.** The first version of this decision made CyberPanel's edits through
+  the API the agent reads zones with (REPLACE, then PRUNE and EXTEND). Measured: any API change of a
+  record set rewrites all of its rows, and the new rows have CyberPanel's `domainOwner_id` NULL, so
+  they drop out of CyberPanel's DNS editor and `listDNSJson`, untouched siblings of an EXTEND
+  included; and a PRUNE of a TXT CyberPanel stored without quotes answers 204 and removes nothing.
+  That code is gone: no server writes through the PowerDNS API now, and a PowerDNS server without a
+  panel answers `unsupported`, as Plesk, HestiaCP, ISPConfig, Virtualmin, DirectAdmin and plain
+  BIND do (D-36).
+- **The helper's unit** needed no change for CyberPanel. Measured with strace inside its sandbox
+  (`systemd-run` with its settings, `ptrace` allowed for the trace only): the CLI writes no file,
+  connects to MySQL over `/var/lib/mysql/mysql.sock`, and tries to fetch the Public Suffix List
+  from `publicsuffix.org` and GitHub, which `IPAddressDeny=any` stops (its DNS queries to the
+  server's resolver go unanswered); `tldextract` then uses the copy it ships with. A create took
+  1.7 s in the sandbox (0.7 s outside), each edit 3 to 4 s with the read-backs. The unit has
+  `owners/` read-only. CyberPanel's Cloudflare sync, where a panel uses it, isn't reached from
+  this sandbox (no internet): such an edit is in CyberPanel and served by PowerDNS, not synced to
+  Cloudflare by this path.
+
+*Measured on the CyberPanel lab box* (2026-11-30; a test user and a website `example.net`
+made with the CLI, the PowerDNS API on for the test only: the agent reads zones through it). The
+owner export listed `example.net` under the test user and CyberPanel's own zones under `admin`,
+written by the helper in its unit's sandbox and readable but not writable by the agent user. The
+round trip (`cmd/paneldns-agent/writeback_lab_test.go`: the agent's own applier, zone read and
+owner file and an in-memory PanelDNS, the agent user spooling to the real state directory; the
+root helper, the lab build, started in `paneldns-agent-writeback.service`'s sandbox whenever the
+inbox filled, as the path unit does): an edit for another account `not_owner`; the six TXT values
+above added, a TXT at the apex and an A record added, changed and deleted, and CyberPanel's own
+unquoted `_dmarc` TXT changed, all `applied` in 2 to 4 s each; a second A at the apex
+`refused_by_panel`. Every row the helper made had `domainOwner_id` set and was in `listDNSJson`;
+`dig @127.0.0.1` served each value as the edit said; the apex's A and SPF rows CyberPanel made kept
+their ids and content throughout; no row was left with `domainOwner_id` NULL. A record added with
+`cyberpanel createDNSRecord` outside the agent left the zone's serial at 1 through the API
+(`serial`, `edited_serial`; D-46), and a new zone was served by PowerDNS only after its zone cache
+refreshed (5 to 15 minutes).
+
+**Tests.** `internal/owners`: the query's output parsed with the website > child domain > zone
+precedence, case and trailing dots, bad names and users skipped, other output refused, the result
+read back by the owner file parser; Detect gives the export on CyberPanel. Linux: modes under
+`UMask=0077`, an unchanged export not rewritten, the agent reads it through `owners.File`,
+`RemoveExport`, an `owners/` the agent user owns, writable by others, a file or a link refused and
+the link's target untouched, a link at the file replaced. `cmd`: `export-owners` writes the owners
+from a fake database answer, keeps the last export when the query fails, removes it on another
+panel without asking a database, refuses non-root; the unit, timer, package entries and preremove
+agree; CyberPanel and cPanel spool, PowerDNS without a panel and HestiaCP answer `unsupported`.
+`internal/writeback`, against a fake CLI that behaves as CyberPanel's was read and measured to: the
+tricky TXT values stored exactly in quoted form beside the panel's unquoted ones, with a list,
+create and list; an edit as delete and create, of the panel's own unquoted TXT too; an MX found by
+its priority; MX, SRV and CNAME passed without the trailing dot and with the priority in its own
+argument; a second A refused before the CLI runs; a record already there not added again; more than
+1,000 characters refused; a failed create rolled back; a record CyberPanel put in the parent zone
+removed there and the old one put back; every argument `--key=value`. `internal/enrol`: the ACL
+plan grants nothing in the state directory for the export. CI: `test-service.sh` starts the
+helper's unit (not a CyberPanel server: it removes the export and says so).
+
+**Residual risk.** The helper runs as root with root's MySQL access, which can write anything in
+CyberPanel's database; what it runs is fixed (one read-only transaction, by argument vector) and
+it has no network and no capability but `CAP_DAC_READ_SEARCH`. The owner file the agent checks
+edits against is root's, so the agent user can't change who owns a zone; a compromised agent can
+decides what it spools, within the root helper's own replay set and caps (D-36, D-42). The
+write-back helper runs CyberPanel's CLI as root, which trusts whatever the `cyberpanel` user can
+change in CyberPanel's site-packages; CyberPanel itself runs that code as root. Owners lag
+CyberPanel by up to five minutes: an edit for a website moved to another account in that time is
+checked against the old owner.

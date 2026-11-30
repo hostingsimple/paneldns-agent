@@ -11,6 +11,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/hostingsimple/paneldns-agent/internal/namedconf"
+	"github.com/hostingsimple/paneldns-agent/internal/zonelist"
 )
 
 type fakeFile struct {
@@ -297,21 +300,67 @@ func TestPowerDNS(t *testing.T) {
 	}
 }
 
-func TestBINDListingReportsInlineKey(t *testing.T) {
+// D-45: with ZoneList set the source never reads named.conf: it lists the
+// zones of the list root wrote, reads their files as before, and refuses a
+// list that is missing, made for another config, or says root couldn't
+// read named.conf.
+func TestBINDReadsTheZoneList(t *testing.T) {
 	m := newFS()
-	m.put("/etc/named.conf", namedConf+`key "xfer-key" { algorithm hmac-sha256; secret "c2VjcmV0"; };`+"\n")
-	b := m.bind(&BIND{ConfFile: "/etc/named.conf", NoCompilezone: true})
-	l, err := b.List(context.Background())
+	// What root reads: named.conf and the rndc key, which the agent can't.
+	l := &namedconf.Loader{ReadFile: func(p string) ([]byte, error) {
+		if f, ok := m[p]; ok {
+			return []byte(f.data), nil
+		}
+		return nil, os.ErrNotExist
+	}}
+	m["/etc/rndc.key"] = &fakeFile{data: `key "rndc-key" { algorithm hmac-sha256; secret "c2VjcmV0"; };`}
+	lst := zonelist.Build(l, "/etc/named.conf", "", "")
+	data, err := zonelist.Marshal(lst)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l.InlineKey == nil || !strings.Contains(l.InlineKey.Error(), `/etc/named.conf:8 (key "xfer-key")`) {
-		t.Fatalf("inline key: %v", l.InlineKey)
+	// The agent's view: named.conf and the key unreadable, the list readable.
+	m["/etc/named.conf"].deny = true
+	m["/etc/rndc.key"].deny = true
+	const listPath = "/var/lib/paneldns-agent/zonelist/zones.json"
+	m.put(listPath, string(data))
+	b := m.bind(&BIND{ConfFile: "/etc/named.conf", ZoneList: listPath, NoCompilezone: true})
+	ctx := context.Background()
+	got, err := b.List(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// The separate, unreadable /etc/rndc.key of newFS is not inline.
-	m.put("/etc/named.conf", namedConf)
-	if l, _ := b.List(context.Background()); l.InlineKey != nil {
-		t.Fatalf("false positive: %v", l.InlineKey)
+	var names []string
+	for _, z := range got.Zones {
+		names = append(names, z.Name)
+	}
+	if !reflect.DeepEqual(names, []string{"example.com", "example.net", "localhost"}) || got.Skipped != 1 || got.Directory != "/var/named" || len(got.Unreadable) != 0 {
+		t.Fatalf("listing %+v", got)
+	}
+	rrs, err := b.Read(ctx, got.Zones[0])
+	if err != nil || len(rrs) != 4 {
+		t.Fatalf("read %d records: %v", len(rrs), err)
+	}
+	if b.ZoneFile(got.Zones[0]) != "/var/named/example.com.db" {
+		t.Fatalf("zone file %s", b.ZoneFile(got.Zones[0]))
+	}
+
+	// Made for another config (CHROOT set since): refused until the helper ran.
+	b2 := m.bind(&BIND{ConfFile: "/etc/named.conf", Chroot: "/var/named/chroot", ZoneList: listPath, NoCompilezone: true})
+	if _, err := b2.List(ctx); err == nil || !strings.Contains(err.Error(), "was made for") {
+		t.Fatalf("stale list: %v", err)
+	}
+	// Root couldn't parse named.conf: the listing fails (D-14), no zones.
+	bad := &zonelist.List{Format: zonelist.Format, ZonesFile: "/etc/named.conf", Error: "reading /etc/named.conf: /etc/named.conf:3: unexpected '}'"}
+	data, _ = zonelist.Marshal(bad)
+	m.put(listPath, string(data))
+	if _, err := b.List(ctx); err == nil || !strings.Contains(err.Error(), "unexpected '}'") {
+		t.Fatalf("error list: %v", err)
+	}
+	// No list yet.
+	delete(m, listPath)
+	if _, err := b.List(ctx); err == nil || !strings.Contains(err.Error(), "no zone list") || !strings.Contains(err.Error(), "export-zones") {
+		t.Fatalf("missing list: %v", err)
 	}
 }
 

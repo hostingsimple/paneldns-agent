@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -41,6 +42,29 @@ var (
 	}
 )
 
+// runCyberPanel runs CyberPanel's CLI by its checked absolute path, with an
+// argument vector, a fixed environment and no shell (D-31, D-47), its
+// output capped. A UTF-8 locale, so its Python reads non-ASCII arguments
+// as UTF-8 (they are canonical escapes already; this is belt and braces).
+var runCyberPanel = func(ctx context.Context, argv []string) ([]byte, error) {
+	p, err := syspath.Exact(argv[0])
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, p, argv[1:]...)
+	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "HOME=/root"}
+	cmd.Dir = "/"
+	out := &cappedBuffer{limit: 16 << 20}
+	cmd.Stdout = out
+	err = cmd.Run()
+	if out.over {
+		return nil, errors.New("CyberPanel's CLI answered more than 16 MB")
+	}
+	return out.Bytes(), err
+}
+
 // helperZoneReader is how apply-writebacks reads a zone for its conflict
 // check: as the agent user in the agent's sandbox (agentZoneReader; a seam
 // for tests, which read in process).
@@ -74,16 +98,35 @@ func retryDenied(read func(context.Context, string) (*zonefile.Canonical, error)
 	}
 }
 
+// How long the write-back's zone read waits for a zone whose files are
+// being written (source.ErrUnsettled, D-46), and how often it looks again.
+// Past settleWait the edit is answered conflict (writeback.ErrZoneChanging),
+// never checked against a half-written zone.
+var settleWait, settleStep = 20 * time.Second, time.Second
+
 // zoneReader reads a zone as a push would (listing, then the source's read
 // and the canonical form), for the write-back's conflict check (D-36).
 func zoneReader(src source.Source) func(ctx context.Context, zone string) (*zonefile.Canonical, error) {
 	return func(ctx context.Context, zone string) (*zonefile.Canonical, error) {
-		ref, err := findZone(ctx, src, zone)
-		if err != nil {
-			return nil, err
+		deadline := time.Now().Add(settleWait)
+		for {
+			ref, err := findZone(ctx, src, zone)
+			if err != nil {
+				return nil, err
+			}
+			c, _, err := engine.Prepare(ctx, src, ref)
+			if !errors.Is(err, source.ErrUnsettled) {
+				return c, err
+			}
+			if time.Now().Add(settleStep).After(deadline) {
+				return nil, fmt.Errorf("%w: %v", writeback.ErrZoneChanging, err)
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(settleStep):
+			}
 		}
-		c, _, err := engine.Prepare(ctx, src, ref)
-		return c, err
 	}
 }
 
@@ -100,30 +143,17 @@ func findZone(ctx context.Context, src source.Source, zone string) (source.ZoneR
 	return source.ZoneRef{}, fmt.Errorf("zone %s isn't one this agent reads", zone)
 }
 
-// writebackApplier picks how edits are made here: cPanel through the root
-// helper's whmapi1, a PowerDNS API source directly, anything else refused.
+// writebackApplier picks how edits are made here: cPanel and CyberPanel
+// through the root helper (whmapi1, CyberPanel's CLI: both need root, D-36,
+// D-47), anything else refused as unsupported, a PowerDNS server without a
+// panel included (no owners to check an edit against).
 func (a *agent) writebackApplier() writeback.Applier {
-	panel := panelName()
-	switch {
-	case panel == host.PanelCPanel:
+	switch panel := panelName(); panel {
+	case host.PanelCPanel, host.PanelCyberPanel:
 		return writeback.SpoolApplier{StateDir: a.stateDir}
-	case a.cfg.ZoneSource == config.SourcePowerDNSAPI:
-		pdns, ok := a.src.(*source.PowerDNS)
-		if !ok {
-			return writeback.Unsupported{Panel: panel}
-		}
-		return writeback.PowerDNSApplier{
-			Read: zoneReader(a.src),
-			Replace: func(ctx context.Context, zone, owner, typ string, ttl int, rdata []string) error {
-				ref, err := findZone(ctx, a.src, zone)
-				if err != nil {
-					return err
-				}
-				return pdns.ReplaceRRSet(ctx, ref, owner, typ, ttl, rdata)
-			},
-		}
+	default:
+		return writeback.Unsupported{Panel: panel}
 	}
-	return writeback.Unsupported{Panel: panel}
 }
 
 // writebackOwners is the owner file as writeback.Owners, nil when there is
@@ -326,6 +356,10 @@ func cmdApplyWritebacks(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "paneldns-agent apply-writebacks:", err)
 		return 1
 	}
+	log := newLogger(cfg.LogLevel, stderr)
+	spool.Removed = func(name, reason string) {
+		log.Warn("spooled edit removed unread", "entry", name, "reason", reason)
+	}
 	edits, err := spool.Edits()
 	if err != nil {
 		fmt.Fprintln(stderr, "paneldns-agent apply-writebacks:", err)
@@ -334,11 +368,15 @@ func cmdApplyWritebacks(args []string, stdout, stderr io.Writer) int {
 	// D-44: the zone is read by the agent user in the agent's sandbox,
 	// never by root (read-zone, started through systemd-run).
 	readZone := helperZoneReader(cfg, *configPath)
-	var applier writeback.Applier = writeback.CPanel{Run: runWHMAPI1}
-	if p := panelName(); p != host.PanelCPanel {
+	var applier writeback.Applier
+	switch p := panelName(); p {
+	case host.PanelCPanel:
+		applier = writeback.CPanel{Run: runWHMAPI1}
+	case host.PanelCyberPanel:
+		applier = writeback.CyberPanel{Run: runCyberPanel}
+	default:
 		applier = writeback.Unsupported{Panel: p}
 	}
-	log := newLogger(cfg.LogLevel, stderr)
 	ctx := context.Background()
 	owners := writebackOwners(newOwners(cfg))
 	n := 0

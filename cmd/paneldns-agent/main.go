@@ -19,12 +19,14 @@ Usage:
   paneldns-agent run       [--config FILE]   run the sync loop (systemd ExecStart)
   paneldns-agent --check   [--config FILE] [--zone NAME] [--json]
   paneldns-agent enrol     --url URL --code - [--config FILE] [--no-acl] [--no-start]
-  paneldns-agent fix-acls  [--config FILE]   (root) restore the agent's read ACLs
+  paneldns-agent fix-acls  [--config FILE] [--strip-only] (root) restore the agent's read ACLs
+  paneldns-agent export-zones [--config FILE] (root) write the zone list the agent reads from named.conf
   paneldns-agent update-units [--config FILE] (root) rewrite this server's unit drop-ins
   paneldns-agent apply-writebacks [--config FILE] (root) make spooled portal edits (cPanel; WRITEBACK=yes)
   paneldns-agent export-accounts  [--config FILE] (root) read panel accounts' emails (ACCOUNT_EMAILS=yes)
-  paneldns-agent prepare-state    (root; the package runs it) make the accounts helper's directory
-  paneldns-agent read-zone [--config FILE] ZONE (agent user; apply-writebacks starts it) a zone's canonical lines
+  paneldns-agent export-owners    [--config FILE] (root) write CyberPanel's domain owners for the agent
+  paneldns-agent prepare-state    (root; the package runs it) make the root helpers' directories
+  paneldns-agent read-zone [--config FILE] [--state-dir DIR] ZONE (agent user; apply-writebacks starts it) a zone's canonical lines
   paneldns-agent version
 
 --code - reads the enrolment code from standard input
@@ -65,8 +67,12 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		return cmdUpdateUnits(args[1:], stdout, stderr)
 	case "apply-writebacks":
 		return cmdApplyWritebacks(args[1:], stdout, stderr)
+	case "export-zones":
+		return cmdExportZones(args[1:], stdout, stderr)
 	case "export-accounts":
 		return cmdExportAccounts(args[1:], stdout, stderr)
+	case "export-owners":
+		return cmdExportOwners(args[1:], stdout, stderr)
 	case "prepare-state":
 		return cmdPrepareState(args[1:], stdout, stderr)
 	case "read-zone":

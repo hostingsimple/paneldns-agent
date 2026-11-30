@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,7 +15,6 @@ import (
 	"time"
 
 	"github.com/hostingsimple/paneldns-agent/internal/config"
-	"github.com/hostingsimple/paneldns-agent/internal/namedconf"
 )
 
 type modeFI struct{ mode fs.FileMode }
@@ -57,8 +57,9 @@ zone "example.net" { type master; file "/var/named/hosted/example.net.db"; };`,
 	if err != nil {
 		t.Fatal(err)
 	}
+	// D-45: named.conf and its includes are never in the plan's reads.
 	wantRead := []string{
-		"/etc/named.conf", "/etc/named.zones.conf", "/etc/virtual/domainowners",
+		"/etc/virtual/domainowners",
 		"/var/named/example.com.db", "/var/named/example.com.db.jnl",
 		"/var/named/hosted/example.net.db", "/var/named/z/zones.example.com.db",
 	}
@@ -71,8 +72,16 @@ zone "example.net" { type master; file "/var/named/hosted/example.net.db"; };`,
 	if !reflect.DeepEqual(p.Traverse, []string{"/etc/virtual"}) {
 		t.Fatalf("traverse %v", p.Traverse)
 	}
-	if !reflect.DeepEqual(p.Skipped, []string{"/etc/rndc.key"}) {
+	if !reflect.DeepEqual(p.Skipped, []string{"/etc/named.conf", "/etc/rndc.key", "/etc/named.zones.conf"}) {
 		t.Fatalf("skipped %v", p.Skipped)
+	}
+	if !reflect.DeepEqual(p.KeyConfig, []string{"/etc/rndc.key"}) {
+		t.Fatalf("key config %v", p.KeyConfig)
+	}
+	for _, f := range p.Skipped {
+		if !slices.Contains(p.Strip, f) {
+			t.Errorf("%s not stripped of the agent's entry", f)
+		}
 	}
 	var ran []string
 	if err := ApplyACLs(p, func(argv []string) error { ran = append(ran, strings.Join(argv[:4], " ")); return nil }); err != nil {
@@ -82,80 +91,141 @@ zone "example.net" { type master; file "/var/named/hosted/example.net.db"; };`,
 		"setfacl -m u:paneldns-agent:x /etc/virtual",
 		"setfacl -m u:paneldns-agent:rx /var/named",
 		"setfacl -d -m u:paneldns-agent:r",
-		"setfacl -m u:paneldns-agent:r /etc/named.conf",
+		"setfacl -m u:paneldns-agent:r /etc/virtual/domainowners",
 	}
 	if !reflect.DeepEqual(ran, want) {
 		t.Fatalf("commands %q", ran)
 	}
 	for _, c := range p.Commands() {
 		for _, a := range c {
-			if a == "/etc/rndc.key" {
-				t.Fatal("ACL granted on the rndc key")
+			if a == "/etc/rndc.key" || a == "/etc/named.conf" || a == "/etc/named.zones.conf" {
+				t.Fatalf("ACL granted on %s", a)
 			}
 		}
 	}
 }
 
-func TestInlineKeysRefused(t *testing.T) {
+// D-45: a key anywhere in named's configuration no longer stops the plan
+// or enrolment (the agent never reads those files), and no config file is
+// ever granted, whatever it holds; the files with a key are listed for the
+// agent unit's InaccessiblePaths= drop-in.
+func TestInlineKeysAccepted(t *testing.T) {
 	tests := []struct {
-		name  string
-		files map[string]string
-		want  string // "" = accepted
+		name    string
+		files   map[string]string
+		keyConf []string
 	}{
 		{"key in named.conf", map[string]string{
 			"/etc/named.conf": `options { directory "/var/named"; };
 key "rndc-key" { secret "c2VjcmV0"; };`,
-		}, `/etc/named.conf:2 (key "rndc-key")`},
+		}, []string{"/etc/named.conf"}},
 		{"key in an include with zones", map[string]string{
 			"/etc/named.conf": `include "/etc/named.zones.conf";`,
 			"/etc/named.zones.conf": `zone "example.com" { type master; file "a.db"; };
 key "tsig-example" { secret "c2VjcmV0"; };`,
-		}, `/etc/named.zones.conf:2 (key "tsig-example")`},
+		}, []string{"/etc/named.zones.conf"}},
 		{"key inside a view", map[string]string{
 			"/etc/named.conf": `view "external" { key "xfer" { secret "c2VjcmV0"; }; zone "example.com" { type master; file "a.db"; }; };`,
-		}, `(key "xfer")`},
-		{"separate key file is fine", map[string]string{
+		}, []string{"/etc/named.conf"}},
+		{"separate key file", map[string]string{
 			"/etc/named.conf": `include "/etc/rndc.key"; controls { inet 127.0.0.1 allow { 127.0.0.1; } keys { "rndc-key"; key; }; };`,
 			"/etc/rndc.key":   `key "rndc-key" { secret "c2VjcmV0"; };`,
-		}, ""},
+		}, []string{"/etc/rndc.key"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			withRoot(t, tt.files)
 			cfg := config.Defaults()
 			cfg.ZonesFile = "/etc/named.conf"
-			errs := []error{RefuseInlineKeys(cfg)}
-			_, err := PlanACLs(cfg)
-			errs = append(errs, err)
-			for i, err := range errs {
-				if tt.want == "" {
-					if err != nil {
-						t.Fatalf("%d: %v", i, err)
+			var out strings.Builder
+			if err := NamedConfPreflight(cfg, &out); err != nil {
+				t.Fatalf("preflight: %v", err)
+			}
+			p, err := PlanACLs(cfg)
+			if err != nil {
+				t.Fatalf("plan: %v", err)
+			}
+			if !reflect.DeepEqual(p.KeyConfig, tt.keyConf) {
+				t.Errorf("key config %v, want %v", p.KeyConfig, tt.keyConf)
+			}
+			for _, c := range p.Commands() {
+				for _, a := range c[1:] {
+					if _, ok := tt.files[a]; ok {
+						t.Fatalf("ACL granted on config file %s", a)
 					}
-					continue
 				}
-				if !errors.Is(err, namedconf.ErrInlineKey) || !strings.Contains(err.Error(), tt.want) || !strings.Contains(err.Error(), "separate file") {
-					t.Fatalf("%d: want inline-key error naming %s, got %v", i, tt.want, err)
-				}
+			}
+			if tt.name != "separate key file" && !strings.Contains(out.String(), "key statements") {
+				t.Errorf("preflight said nothing about the key: %q", out.String())
+			}
+			if strings.Contains(out.String(), "c2VjcmV0") {
+				t.Fatal("preflight printed the secret")
 			}
 		})
 	}
 }
 
-func TestEnrolRefusesInlineKeyBeforeContactingPanelDNS(t *testing.T) {
+// A zone may not use a config file as its file or $INCLUDE it: the agent
+// would need to read it.
+func TestPlanACLsRefusesConfigAsZoneData(t *testing.T) {
+	for name, files := range map[string]map[string]string{
+		"zone file": {"/etc/named.conf": `zone "example.com" { type master; file "/etc/named.conf"; };`},
+		"$INCLUDE": {
+			"/etc/named.conf":           `include "/var/named/zones.conf"; options { directory "/var/named"; };`,
+			"/var/named/zones.conf":     `zone "example.com" { type master; file "example.com.db"; };`,
+			"/var/named/example.com.db": "$INCLUDE zones.conf\n",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			withRoot(t, files)
+			cfg := config.Defaults()
+			cfg.ZonesFile = "/etc/named.conf"
+			if _, err := PlanACLs(cfg); err == nil || !strings.Contains(err.Error(), "named's configuration") {
+				t.Fatalf("got %v", err)
+			}
+		})
+	}
+}
+
+// Enrol takes a named.conf with an inline key (stock Plesk) and goes on to
+// PanelDNS; a named.conf that doesn't parse still stops it first.
+func TestEnrolPreflight(t *testing.T) {
 	withRoot(t, map[string]string{"/etc/named.conf": `key "k" { secret "c2VjcmV0"; }; zone "example.com" { type master; file "a.db"; };`})
 	dir := t.TempDir()
+	var out strings.Builder
 	_, err := Run(context.Background(), Options{
 		URL: "https://app.example.com", Code: "x", ConfigPath: filepath.Join(dir, "c.conf"), StateDir: filepath.Join(dir, "s"),
-		SkipRootTest: true,
-		Detect:       func() (Detected, error) { return Detected{ZoneSource: "bind", ZonesFile: "/etc/named.conf"}, nil },
+		SkipRootTest: true, Out: &out,
+		Detect: func() (Detected, error) { return Detected{ZoneSource: "bind", ZonesFile: "/etc/named.conf"}, nil },
+		HTTP:   &http.Client{Transport: refuseTransport{}},
 	})
-	if !errors.Is(err, namedconf.ErrInlineKey) || !strings.Contains(err.Error(), "/etc/named.conf:1") {
+	if err == nil || !strings.Contains(err.Error(), "enrolment failed") {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "s")); err == nil {
+	if !strings.Contains(out.String(), `/etc/named.conf:1 (key "k")`) {
+		t.Errorf("output %q", out.String())
+	}
+
+	withRoot(t, map[string]string{"/etc/named.conf": `zone "example.com" { type master; file "a.db"; `})
+	_, err = Run(context.Background(), Options{
+		URL: "https://app.example.com", Code: "x", ConfigPath: filepath.Join(dir, "c.conf"), StateDir: filepath.Join(dir, "s2"),
+		SkipRootTest: true,
+		Detect:       func() (Detected, error) { return Detected{ZoneSource: "bind", ZonesFile: "/etc/named.conf"}, nil },
+		HTTP:         &http.Client{Transport: refuseTransport{}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "reading /etc/named.conf") {
+		t.Fatalf("unparsable named.conf: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "s2")); err == nil {
 		t.Fatal("state directory created although enrolment was refused")
 	}
+}
+
+// refuseTransport fails every request: the test never reaches PanelDNS.
+type refuseTransport struct{}
+
+func (refuseTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("no network in tests")
 }
 
 func TestPlanACLsFollowsZoneIncludes(t *testing.T) {
@@ -324,8 +394,16 @@ zone "c.example" { type master; file "plain/c.example.db"; };`,
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !reflect.DeepEqual(p.Dirs, tt.dirs) || !reflect.DeepEqual(p.NoDefault, tt.noDefault) || !reflect.DeepEqual(p.Strip, tt.strip) {
-				t.Fatalf("dirs %v no-default %v strip %v; want %v %v %v", p.Dirs, p.NoDefault, p.Strip, tt.dirs, tt.noDefault, tt.strip)
+			// named.conf and its includes are always stripped (D-45);
+			// here only the key files found beside the zones count.
+			var strip []string
+			for _, f := range p.Strip {
+				if !slices.Contains(p.Skipped, f) || slices.Contains(p.KeyConfig, f) {
+					strip = append(strip, f)
+				}
+			}
+			if !reflect.DeepEqual(p.Dirs, tt.dirs) || !reflect.DeepEqual(p.NoDefault, tt.noDefault) || !reflect.DeepEqual(strip, tt.strip) {
+				t.Fatalf("dirs %v no-default %v strip %v; want %v %v %v", p.Dirs, p.NoDefault, strip, tt.dirs, tt.noDefault, tt.strip)
 			}
 			no := map[string]bool{}
 			for _, d := range tt.noDefault {
@@ -372,7 +450,8 @@ func TestPlanACLsKeyScanSkipsSymlinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(p.Strip) != 0 || len(p.NoDefault) != 0 {
+	// Only named.conf (D-45: the agent's entry always goes from it).
+	if !reflect.DeepEqual(p.Strip, []string{"/etc/named.conf"}) || len(p.NoDefault) != 0 {
 		t.Fatalf("strip %v no-default %v", p.Strip, p.NoDefault)
 	}
 }
@@ -455,6 +534,78 @@ zone "example.org" { type master; file "example.org.db"; key-directory "/etc/dns
 		for _, a := range c {
 			if strings.HasPrefix(a, "/etc/dnssec") || strings.HasSuffix(a, ".private") {
 				t.Errorf("setfacl on %s: %q", a, c)
+			}
+		}
+	}
+}
+
+// D-45: what the agent's unit makes inaccessible for a config file with a
+// key. Inside a chroot, a directory the agent needs nothing from goes whole
+// (Plesk's etc/: a mount on the file itself is lost when Plesk replaces
+// named.conf, measured); a directory it reads from, or one outside a
+// chroot, keeps the file only.
+func TestPlanACLsInaccessible(t *testing.T) {
+	const chroot = "/var/named/run-root"
+	tests := []struct {
+		name   string
+		chroot string
+		conf   string
+		files  map[string]string
+		want   []string
+	}{
+		{"plesk", chroot, chroot + "/etc/named.conf", map[string]string{
+			chroot + "/etc/named.conf": `options { directory "/var"; }; key "rndc-key" { secret "c2VjcmV0"; };
+zone "a.example" { type master; file "a.example"; };`,
+			chroot + "/var/a.example": "",
+		}, []string{chroot + "/etc"}},
+		{"zone files beside named.conf in the chroot", chroot, chroot + "/etc/named.conf", map[string]string{
+			chroot + "/etc/named.conf": `options { directory "/etc"; }; key "rndc-key" { secret "c2VjcmV0"; };
+zone "a.example" { type master; file "a.example.db"; };`,
+			chroot + "/etc/a.example.db": "",
+		}, []string{chroot + "/etc/named.conf"}},
+		{"no chroot", "", "/etc/named.conf", map[string]string{
+			"/etc/named.conf": `options { directory "/var/named"; }; include "/etc/rndc.key"; key "x" { secret "c2VjcmV0"; };
+zone "a.example" { type master; file "a.example.db"; };`,
+			"/etc/rndc.key":           `key "rndc-key" { secret "c2VjcmV0"; };`,
+			"/var/named/a.example.db": "",
+		}, []string{"/etc/named.conf", "/etc/rndc.key"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			withRoot(t, tt.files)
+			cfg := config.Defaults()
+			cfg.ZonesFile, cfg.Chroot = tt.conf, tt.chroot
+			p, err := PlanACLs(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(p.Inaccessible, tt.want) {
+				t.Fatalf("inaccessible %v, want %v", p.Inaccessible, tt.want)
+			}
+		})
+	}
+}
+
+// D-47: CyberPanel's owner file is the root helper's export in the agent's
+// state directory, which the agent reads through its group: the plan grants
+// nothing there, and nothing above it to traverse (D-42).
+func TestPlanACLsSkipsOwnerExport(t *testing.T) {
+	withRoot(t, map[string]string{
+		"/etc/named.conf":                             `options { directory "/var/named"; }; zone "example.com" { type master; file "example.com.db"; };`,
+		"/var/named/example.com.db":                   "",
+		"/var/lib/paneldns-agent/owners/domainowners": "",
+	})
+	cfg := config.Defaults()
+	cfg.ZonesFile = "/etc/named.conf"
+	cfg.OwnersFile = "/var/lib/paneldns-agent/owners/domainowners"
+	p, err := PlanACLs(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range p.Commands() {
+		for _, a := range c {
+			if strings.HasPrefix(a, config.StateDir) {
+				t.Fatalf("ACL command on the state directory: %q", c)
 			}
 		}
 	}

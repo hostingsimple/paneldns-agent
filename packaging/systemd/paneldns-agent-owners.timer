@@ -1,0 +1,15 @@
+# paneldns-agent-owners.timer: every five minutes, and soon after boot
+# (docs/DECISIONS.md D-47). Enrol enables it on CyberPanel:
+# systemctl enable --now paneldns-agent-owners.timer
+
+[Unit]
+Description=PanelDNS agent: read CyberPanel's domain owners every five minutes
+Documentation=https://github.com/hostingsimple/paneldns-agent/blob/main/docs/INSTALL.md
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30s
+
+[Install]
+WantedBy=timers.target

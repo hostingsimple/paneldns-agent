@@ -288,3 +288,53 @@ view "external" { zone "b.example" { type master; file "b.db"; key-directory "ke
 		t.Fatalf("default key directory listed: %v", c.KeyDirs)
 	}
 }
+
+// Plesk Obsidian 18.0.82 on Debian 12 (measured): named.conf, in the
+// /var/named/run-root chroot, holds the rndc key inline, which is found
+// (enrol reports it; D-45); with the key moved to a key-only include
+// (named.conf keeps the controls block) it is not, and Plesk's zones read
+// either way.
+func TestPleskInlineKey(t *testing.T) {
+	const chroot = "/var/named/run-root"
+	opts := "version \"none\";\n"
+	fs := fakeFS{chroot + "/etc/named.conf": fixture(t, "plesk-named.conf"), chroot + "/etc/named-user-options.conf": &opts}
+	c, err := Read(fs.loader(chroot), chroot+"/etc/named.conf", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.InlineKeys) != 1 || c.InlineKeys[0].Line != 13 || c.InlineKeys[0].Name != "rndc-key" {
+		t.Fatalf("inline keys %+v", c.InlineKeys)
+	}
+	if got := c.InlineKeys[0].String(); got != chroot+`/etc/named.conf:13 (key "rndc-key")` {
+		t.Errorf("key reference %q", got)
+	}
+	pleskZone := func(c *Conf) bool {
+		for _, z := range c.Zones {
+			if z.Name == "plesk-a.example" && z.File == chroot+"/var/plesk-a.example" {
+				return true
+			}
+		}
+		return false
+	}
+	if !pleskZone(c) {
+		t.Fatalf("zones %+v", c.Zones)
+	}
+
+	main := *fixture(t, "plesk-named.conf")
+	i, j := strings.Index(main, "key \"rndc-key\""), strings.Index(main, "controls {")
+	key := main[i:j]
+	moved := main[:i] + "include \"/etc/named.keys.conf\";\n\n" + main[j:]
+	fs[chroot+"/etc/named.conf"] = &moved
+	fs[chroot+"/etc/named.keys.conf"] = &key
+	c, err = Read(fs.loader(chroot), chroot+"/etc/named.conf", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.InlineKeys) != 0 || !pleskZone(c) {
+		t.Fatalf("after the move: inline keys %+v, zones %+v", c.InlineKeys, c.Zones)
+	}
+	fs[chroot+"/etc/named.keys.conf"] = nil // 0640 root:bind: the agent can't read it
+	if c, err = Read(fs.loader(chroot), chroot+"/etc/named.conf", ""); err != nil || len(c.InlineKeys) != 0 || !pleskZone(c) {
+		t.Fatalf("unreadable key file: %v %+v", err, c)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"mime"
 	"net/http"
@@ -46,8 +47,47 @@ type PowerDNS struct {
 	NoAXFR   bool
 	Run      func(ctx context.Context, argv []string) (stdout, stderr []byte, err error)
 
+	// Reread is how often a zone whose serial didn't change is read again
+	// (PDNS_REREAD, D-46); 0 reads a zone only when its serial changes.
+	// Panels that write PowerDNS's database directly can change records
+	// without bumping either serial (measured on CyberPanel 3.0: adding and
+	// deleting records left serial and edited_serial at 1), and the API has
+	// no other change marker (no counter, ETag or hash; the zone object's
+	// serial, notified_serial and edited_serial are all it gives:
+	// https://doc.powerdns.com/authoritative/http-api/zone.html). A re-read
+	// costs one export; the canonical hash comparison stops a push when
+	// nothing changed.
+	Reread time.Duration
+	// Now is the clock the re-read schedule uses; nil is time.Now.
+	Now func() time.Time
+
 	mu  sync.Mutex
 	key string
+}
+
+// MaxRereadsPerMinute bounds the re-reads of zones whose serial didn't
+// change: with many zones the period is stretched so that, on average, no
+// more than this many are read a minute (10,000 zones: about every 17
+// minutes). A serial change is always read on the next scan.
+const MaxRereadsPerMinute = 600
+
+// rereadPeriod is the re-read period for n zones (0: off).
+func (p *PowerDNS) rereadPeriod(n int) time.Duration {
+	if p.Reread <= 0 {
+		return 0
+	}
+	return max(p.Reread, time.Duration(n)*time.Minute/MaxRereadsPerMinute)
+}
+
+// rereadSlot numbers the period a zone is in. Each zone's periods start at
+// its own offset (a hash of its name), so the re-reads are spread over the
+// period instead of all falling in one scan.
+func rereadSlot(name string, now time.Time, period time.Duration) int64 {
+	secs := max(int64(period/time.Second), 1)
+	h := fnv.New64a()
+	h.Write([]byte(name))
+	phase := int64(h.Sum64() % uint64(secs))
+	return (now.Unix() + phase) / secs
 }
 
 // AXFRTimeout bounds one AXFR read.
@@ -183,6 +223,11 @@ func (p *PowerDNS) List(ctx context.Context) (*Listing, error) {
 		return nil, fmt.Errorf("PowerDNS zone list: %w", err)
 	}
 	out := &Listing{Backend: "powerdns-api"}
+	now := time.Now()
+	if p.Now != nil {
+		now = p.Now()
+	}
+	period := p.rereadPeriod(len(zs))
 	for _, z := range zs {
 		if !isPrimaryKind(z.Kind) {
 			out.Skipped++
@@ -192,11 +237,14 @@ func (p *PowerDNS) List(ctx context.Context) (*Listing, error) {
 			out.Warnings = append(out.Warnings, "PowerDNS listed a zone without id or name")
 			continue
 		}
-		out.Zones = append(out.Zones, ZoneRef{
-			Name:        normalize(z.Name),
-			Fingerprint: "s=" + strconv.FormatUint(uint64(z.Serial), 10) + ";e=" + strconv.FormatUint(uint64(z.EditedSerial), 10),
-			key:         z.ID,
-		})
+		name := normalize(z.Name)
+		fp := "s=" + strconv.FormatUint(uint64(z.Serial), 10) + ";e=" + strconv.FormatUint(uint64(z.EditedSerial), 10)
+		if period > 0 {
+			// D-46: the fingerprint also changes once a period, so the zone
+			// is read again even when the panel left the serial alone.
+			fp += ";r=" + strconv.FormatInt(rereadSlot(name, now, period), 10)
+		}
+		out.Zones = append(out.Zones, ZoneRef{Name: name, Fingerprint: fp, key: z.ID})
 	}
 	return out, nil
 }
@@ -314,76 +362,4 @@ func (p *PowerDNS) Running(ctx context.Context) (Running, string) {
 		return RunningYes, "API answered with an error: " + err.Error()
 	}
 	return RunningYes, "API answered"
-}
-
-// PDNSRecord is one record of a PowerDNS API RRset.
-type PDNSRecord struct {
-	Content  string `json:"content"`
-	Disabled bool   `json:"disabled"`
-}
-
-// ReplaceRRSet sets one RRset of ref with the API's PATCH (changetype
-// REPLACE; DELETE when contents is empty), for the portal write-back
-// (DECISIONS D-36). owner is absolute with its trailing dot; contents are
-// master-file rdata with absolute names. Only an agent whose admin set
-// WRITEBACK=yes ever calls it.
-// API: https://doc.powerdns.com/authoritative/http-api/zone.html#patch--servers-server_id-zones-zone_id
-func (p *PowerDNS) ReplaceRRSet(ctx context.Context, ref ZoneRef, owner, typ string, ttl int, contents []string) error {
-	type rrset struct {
-		Name       string       `json:"name"`
-		Type       string       `json:"type"`
-		TTL        int          `json:"ttl,omitempty"`
-		ChangeType string       `json:"changetype"`
-		Records    []PDNSRecord `json:"records"`
-	}
-	set := rrset{Name: owner, Type: typ, ChangeType: "REPLACE", TTL: ttl, Records: []PDNSRecord{}}
-	if len(contents) == 0 {
-		set.ChangeType, set.TTL = "DELETE", 0
-	}
-	for _, c := range contents {
-		set.Records = append(set.Records, PDNSRecord{Content: c})
-	}
-	body, err := json.Marshal(map[string]any{"rrsets": []rrset{set}})
-	if err != nil {
-		return err
-	}
-	key, err := p.apiKey(false)
-	if err != nil {
-		return err
-	}
-	check := p.CheckListener
-	if check == nil {
-		check = func(base string) error { return checkListener(base, osReadFile) }
-	}
-	if err := check(p.BaseURL); err != nil {
-		return fmt.Errorf("PowerDNS API: %w", err)
-	}
-	id := ref.key
-	if id == "" {
-		id = ref.Name + "."
-	}
-	rel := "/api/v1/servers/" + url.PathEscape(p.serverID()) + "/zones/" + url.PathEscape(id)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, strings.TrimRight(p.BaseURL, "/")+rel, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("X-API-Key", key)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := p.client().Do(req)
-	if err != nil {
-		return fmt.Errorf("PowerDNS API: %w", err)
-	}
-	defer resp.Body.Close()
-	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
-		var e struct {
-			Error string `json:"error"`
-		}
-		text := strings.TrimSpace(string(msg))
-		if json.Unmarshal(msg, &e) == nil && e.Error != "" {
-			text = e.Error
-		}
-		return fmt.Errorf("PowerDNS refused the change: HTTP %d: %s", resp.StatusCode, text)
-	}
-	return nil
 }

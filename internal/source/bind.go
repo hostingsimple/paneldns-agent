@@ -23,6 +23,7 @@ import (
 	"github.com/hostingsimple/paneldns-agent/internal/safefs"
 	"github.com/hostingsimple/paneldns-agent/internal/syspath"
 	"github.com/hostingsimple/paneldns-agent/internal/zonefile"
+	"github.com/hostingsimple/paneldns-agent/internal/zonelist"
 )
 
 // MaxCompiledSize caps named-compilezone output for one zone.
@@ -36,11 +37,24 @@ type BIND struct {
 	ConfFile string // ZONES_FILE, host path
 	Chroot   string // CHROOT
 	View     string // VIEW
+	// ZoneList is the zone list the root helper writes from named.conf
+	// (zonelist.Path; docs/DECISIONS.md D-45). The agent sets it, and then
+	// never reads named.conf: List takes the zones from the list. Empty
+	// parses ConfFile directly (tests and tools run with access to it).
+	ZoneList string
 
 	// Compilezone is the named-compilezone path; "" looks it up. Set
 	// NoCompilezone to use the built-in parser only.
 	Compilezone   string
 	NoCompilezone bool
+
+	// Settle is the settle window (ZONE_SETTLE, D-46): a zone whose file,
+	// journal or $INCLUDE was changed less than Settle ago is not read
+	// (ErrUnsettled) until a later scan. 0 turns the window off; the check
+	// that the files didn't change during the read is always made.
+	Settle time.Duration
+	// Now is the clock the settle window uses; nil is time.Now.
+	Now func() time.Time
 
 	// Seams for tests; nil means the real OS.
 	ReadFile func(string) ([]byte, error)
@@ -119,20 +133,56 @@ func (b *BIND) stat(p string) (fs.FileInfo, error) {
 	return os.Stat(p)
 }
 
+// namedConf returns named's configuration: from the zone list when ZoneList is
+// set (D-45), else parsed from ConfFile.
+func (b *BIND) namedConf() (*namedconf.Conf, error) {
+	if b.ZoneList == "" {
+		l := &namedconf.Loader{ReadFile: b.readFile, Glob: b.Glob, Chroot: b.Chroot}
+		if l.Glob == nil {
+			l.Glob = filepath.Glob
+		}
+		conf, err := namedconf.Read(l, b.ConfFile, b.View)
+		if err != nil {
+			return nil, fmt.Errorf("reading %s: %w", b.ConfFile, err)
+		}
+		return conf, nil
+	}
+	var lst *zonelist.List
+	var err error
+	if b.ReadFile != nil {
+		var data []byte
+		if data, err = b.ReadFile(b.ZoneList); err == nil {
+			lst, err = zonelist.Parse(data)
+		} else if errors.Is(err, fs.ErrNotExist) {
+			_, err = zonelist.Load(b.ZoneList) // the same message
+		}
+	} else {
+		lst, err = zonelist.Load(b.ZoneList)
+	}
+	if err != nil {
+		return nil, err
+	}
+	// A list made for another ZONES_FILE, CHROOT or VIEW (the config was
+	// changed since): wait for the helper, which the config's change starts.
+	if lst.ZonesFile != b.ConfFile || lst.Chroot != b.Chroot || lst.View != b.View {
+		return nil, fmt.Errorf("the zone list %s was made for ZONES_FILE=%s CHROOT=%s VIEW=%s, not this config's ZONES_FILE=%s CHROOT=%s VIEW=%s; as root run: paneldns-agent export-zones",
+			b.ZoneList, lst.ZonesFile, lst.Chroot, lst.View, b.ConfFile, b.Chroot, b.View)
+	}
+	if lst.Error != "" {
+		return nil, fmt.Errorf("the root helper could not read named's configuration: %s", lst.Error)
+	}
+	return lst.Conf(), nil
+}
+
 // List implements Source.
 func (b *BIND) List(ctx context.Context) (*Listing, error) {
-	l := &namedconf.Loader{ReadFile: b.readFile, Glob: b.Glob, Chroot: b.Chroot}
-	if l.Glob == nil {
-		l.Glob = filepath.Glob
-	}
-	conf, err := namedconf.Read(l, b.ConfFile, b.View)
+	conf, err := b.namedConf()
 	if err != nil {
-		return nil, fmt.Errorf("reading %s: %w", b.ConfFile, err)
+		return nil, err
 	}
 	out := &Listing{
 		Backend: "bind", View: conf.View, Directory: conf.Directory,
 		Skipped: conf.Skipped, Other: conf.OtherViews,
-		InlineKey: namedconf.InlineKeyError(conf.InlineKeys),
 	}
 	for _, inc := range conf.Includes {
 		if !inc.Readable {
@@ -284,12 +334,40 @@ func (b *BIND) Read(ctx context.Context, ref ZoneRef) ([]zonefile.RR, error) {
 	if strings.HasPrefix(z.Name, "-") {
 		return nil, fmt.Errorf("zone name %q starts with \"-\"; not read", z.Name)
 	}
+	// D-46: never a half-written zone. The zone file, its journal and the
+	// files it $INCLUDEs must have been still for the settle window before
+	// the read, and unchanged after it; otherwise the read is put off to a
+	// later scan, never reported as the zone's content.
+	before := b.stamps([]string{z.File, z.Journal})
+	if err := b.checkSettled(before); err != nil {
+		return nil, err
+	}
 	roots := b.includeRoots(conf)
 	if z.Format == "text" {
-		if err := b.checkIncludes(conf, z, roots); err != nil {
+		incs, err := b.checkIncludes(conf, z, roots)
+		if err != nil {
+			if p := b.changedSince(before); p != "" {
+				return nil, fmt.Errorf("%w: %s changed while it was read; it is read on a later scan", ErrUnsettled, p)
+			}
 			return nil, err
 		}
+		incBefore := b.stamps(incs)
+		if err := b.checkSettled(incBefore); err != nil {
+			return nil, err
+		}
+		before = append(before, incBefore...)
 	}
+	rrs, err := b.readZone(ctx, conf, z, roots)
+	// A read that failed while the files changed (named-compilezone's "has
+	// no NS records" on a file cut short) is put off too, not reported.
+	if p := b.changedSince(before); p != "" {
+		return nil, fmt.Errorf("%w: %s changed while it was read; it is read on a later scan", ErrUnsettled, p)
+	}
+	return rrs, err
+}
+
+// readZone reads z with named-compilezone, or the built-in parser.
+func (b *BIND) readZone(ctx context.Context, conf *namedconf.Conf, z namedconf.Zone, roots []string) ([]zonefile.RR, error) {
 	origin := z.Name
 	if bin := b.CompilezonePath(); bin != "" {
 		out, err := b.compile(ctx, CompileArgs(bin, conf, z))
@@ -370,9 +448,11 @@ func includeAllowed(target string, roots []string) (string, error) {
 // checkIncludes follows $INCLUDE through a text zone file and the files it
 // includes (as named-compilezone will) and refuses the zone when one is
 // not allowed. Files that don't exist or can't be opened are left to
-// named-compilezone, which reports them.
-func (b *BIND) checkIncludes(conf *namedconf.Conf, z namedconf.Zone, roots []string) error {
+// named-compilezone, which reports them. It returns the included files
+// found (for the settle window, D-46).
+func (b *BIND) checkIncludes(conf *namedconf.Conf, z namedconf.Zone, roots []string) ([]string, error) {
 	seen := map[string]bool{z.File: true}
+	var found []string
 	var walk func(file, root string, depth int) error
 	walk = func(file, root string, depth int) error {
 		var data []byte
@@ -415,13 +495,17 @@ func (b *BIND) checkIncludes(conf *namedconf.Conf, z namedconf.Zone, roots []str
 				continue
 			}
 			seen[p] = true
+			found = append(found, p)
 			if err := walk(p, root, depth+1); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	return walk(z.File, "", 0)
+	if err := walk(z.File, "", 0); err != nil {
+		return nil, err
+	}
+	return found, nil
 }
 
 func (b *BIND) compile(ctx context.Context, argv []string) ([]byte, error) {

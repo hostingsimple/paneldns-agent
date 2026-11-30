@@ -15,6 +15,7 @@ import (
 	"github.com/hostingsimple/paneldns-agent/internal/config"
 	"github.com/hostingsimple/paneldns-agent/internal/enrol"
 	"github.com/hostingsimple/paneldns-agent/internal/netguard"
+	"github.com/hostingsimple/paneldns-agent/internal/zonelist"
 )
 
 func TestFixACLsRefusesNonRoot(t *testing.T) {
@@ -34,11 +35,20 @@ func withUnits(t *testing.T) (calls *[]string) {
 	oldP, oldS, oldU, oldR := aclPathDropIn, aclServiceDropIn, unitsSupported, runSystemctl
 	aclPathDropIn = filepath.Join(dir, "paneldns-agent-acl.path.d", "watch.conf")
 	aclServiceDropIn = filepath.Join(dir, "paneldns-agent-acl.service.d", "watch.conf")
-	oldN, oldH, oldL := agentNetDropIn, agentHomeDropIn, lookupHost
+	oldN, oldH, oldK, oldL := agentNetDropIn, agentHomeDropIn, agentKeyConfDropIn, lookupHost
 	agentNetDropIn = filepath.Join(dir, "paneldns-agent.service.d", "10-paneldns-network.conf")
 	agentHomeDropIn = filepath.Join(dir, "paneldns-agent.service.d", "20-paneldns-home.conf")
+	agentKeyConfDropIn = filepath.Join(dir, "paneldns-agent.service.d", "30-paneldns-named-keys.conf")
 	lookupHost = func(*netguard.Guard, string) ([]netip.Addr, error) { return nil, errors.New("no lookups in tests") }
-	t.Cleanup(func() { agentNetDropIn, agentHomeDropIn, lookupHost = oldN, oldH, oldL })
+	t.Cleanup(func() { agentNetDropIn, agentHomeDropIn, agentKeyConfDropIn, lookupHost = oldN, oldH, oldK, oldL })
+	oldZP, oldZS, oldB := zonesPathDropIn, zonesServiceDropIn, buildZoneList
+	zonesPathDropIn = filepath.Join(dir, "paneldns-agent-zones.path.d", "watch.conf")
+	zonesServiceDropIn = filepath.Join(dir, "paneldns-agent-zones.service.d", "watch.conf")
+	// Root's read of named.conf: no named.conf here unless a test sets one.
+	buildZoneList = func(cfg config.Config) *zonelist.List {
+		return &zonelist.List{Format: zonelist.Format, ZonesFile: cfg.ZonesFile, Error: "no named.conf in tests"}
+	}
+	t.Cleanup(func() { zonesPathDropIn, zonesServiceDropIn, buildZoneList = oldZP, oldZS, oldB })
 	unitsSupported = true
 	calls = &[]string{}
 	runSystemctl = func(args ...string) ([]byte, error) {
@@ -195,5 +205,24 @@ func TestACLUnitHardening(t *testing.T) {
 	if !reflect.DeepEqual(path["Unit"], []string{enrol.ACLServiceUnit}) || !reflect.DeepEqual(path["PathChanged"], []string{config.DefaultPath}) ||
 		len(path["TriggerLimitIntervalSec"]) != 1 || len(path["TriggerLimitBurst"]) != 1 || !reflect.DeepEqual(path["WantedBy"], []string{"paths.target"}) {
 		t.Errorf("path unit %v", path)
+	}
+}
+
+// A PowerDNS API source has no files to watch: update-units wrote the
+// watcher's drop-ins and printed "watching " with nothing after it.
+func TestSyncWatchUnitsQuietWithNothingToWatch(t *testing.T) {
+	withUnits(t)
+	var out bytes.Buffer
+	if _, err := syncWatchUnits(enrol.WatchList{}, &out, false); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "watching") {
+		t.Fatalf("output %q", out.String())
+	}
+	if _, err := syncWatchUnits(enrol.WatchList{Watch: []string{"/var/named"}}, &out, false); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "watching /var/named") {
+		t.Fatalf("output %q", out.String())
 	}
 }

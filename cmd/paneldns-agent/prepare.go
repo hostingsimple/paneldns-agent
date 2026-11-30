@@ -6,12 +6,15 @@ import (
 
 	"github.com/hostingsimple/paneldns-agent/internal/accounts"
 	"github.com/hostingsimple/paneldns-agent/internal/config"
+	"github.com/hostingsimple/paneldns-agent/internal/owners"
 	"github.com/hostingsimple/paneldns-agent/internal/safefs"
+	"github.com/hostingsimple/paneldns-agent/internal/zonelist"
 )
 
 // cmdPrepareState is `paneldns-agent prepare-state` (root; the package's
-// postinstall): the accounts helper's directory in the agent's state
-// directory, root:paneldns-agent 0750 (D-41). The agent user owns the state
+// postinstall): the accounts helper's and the zone list helper's
+// directories in the agent's state directory, root:paneldns-agent 0750
+// (D-41, D-45). The agent user owns the state
 // directory, so whatever is at accounts/ may be the agent's: a link, or a
 // file, there is removed, never followed, and the owner and mode are set on
 // the directory's own descriptor (D-42). `install -d` would follow a link
@@ -48,11 +51,16 @@ func cmdPrepareState(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "paneldns-agent prepare-state:", err)
 		return 1
 	}
-	if err := safefs.Ensure(d, accounts.Dir, accounts.DirMode, rootUID, gid); err != nil {
-		fmt.Fprintln(stderr, "paneldns-agent prepare-state:", err)
-		return 1
+	// The accounts helper's directory (D-41), the zone list helper's (D-45)
+	// and the owner export's (D-47): all root:paneldns-agent 0750, written
+	// by root, read by the agent user.
+	for _, sub := range []string{accounts.Dir, zonelist.Dir, owners.ExportDir} {
+		if err := safefs.Ensure(d, sub, accounts.DirMode, rootUID, gid); err != nil {
+			fmt.Fprintln(stderr, "paneldns-agent prepare-state:", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "prepare-state: %s/%s ready\n", *stateDir, sub)
 	}
-	fmt.Fprintf(stdout, "prepare-state: %s/%s ready\n", *stateDir, accounts.Dir)
 	return 0
 }
 

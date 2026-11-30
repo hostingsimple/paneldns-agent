@@ -122,7 +122,20 @@ type Engine struct {
 	writebacksPending int
 	accountsWanted    bool
 	accountsHash      string
+
+	// deferred holds the zones whose read was put off because their files
+	// were being written (source.ErrUnsettled, D-46), with when that began.
+	deferred map[string]time.Time
 }
+
+// Bounds on a zone whose files are being written (D-46). It is read again
+// DeferredRescan after the scan that put it off, not a whole interval later;
+// one still changing after MaxDeferral is reported as a read error (it keeps
+// its last content) and waits for the normal interval again.
+const (
+	DeferredRescan = 10 * time.Second
+	MaxDeferral    = 5 * time.Minute
+)
 
 // CheckRequestInterval is the shortest time between two requested
 // self-checks: a server that keeps asking gets one every 10 minutes.
@@ -148,7 +161,7 @@ func New(cfg Config, src source.Source, api API, owners Owners, st *state.State,
 	}
 	return &Engine{
 		cfg: cfg, src: src, api: api, owners: owners, log: log, st: st,
-		refs: map[string]source.ZoneRef{}, cache: map[string]*prepared{},
+		refs: map[string]source.ZoneRef{}, cache: map[string]*prepared{}, deferred: map[string]time.Time{},
 		inventoryDue: true, needEpoch: cfg.NeedEpoch, keyPending: cfg.KeyPending,
 		Now: time.Now,
 	}
@@ -299,6 +312,11 @@ func (e *Engine) scan(ctx context.Context, full bool, start time.Time) error {
 			continue
 		}
 		p, err := e.prepare(ctx, ref)
+		if errors.Is(err, source.ErrUnsettled) {
+			e.putOff(name, zs, err)
+			continue
+		}
+		delete(e.deferred, name)
 		if err != nil {
 			if zs.Error != err.Error() {
 				e.log.Warn("zone not read", "zone", name, "err", err)
@@ -344,6 +362,11 @@ func (e *Engine) scan(ctx context.Context, full bool, start time.Time) error {
 		delete(e.st.Zones, name)
 		e.dropCache(name)
 	}
+	for name := range e.deferred {
+		if _, ok := present[name]; !ok {
+			delete(e.deferred, name)
+		}
+	}
 	e.st.ConfigFiles = e.st.ConfigFiles[:0]
 	for f := range declared {
 		e.st.ConfigFiles = append(e.st.ConfigFiles, f)
@@ -352,6 +375,38 @@ func (e *Engine) scan(ctx context.Context, full bool, start time.Time) error {
 	e.refs = present
 	e.listing = listing
 	return nil
+}
+
+// putOff leaves a zone whose files are being written as it was (its last
+// fingerprint, hash and error, so it is neither pushed from a half-written
+// file nor reported, nor ever counted as deleted: it stays in the listing)
+// and reads it again on a later scan (D-46).
+func (e *Engine) putOff(name string, zs *state.Zone, err error) {
+	since, ok := e.deferred[name]
+	if !ok {
+		since = e.Now()
+		e.deferred[name] = since
+	}
+	if waited := e.Now().Sub(since); waited >= MaxDeferral {
+		msg := fmt.Sprintf("not read: its files have kept changing for %s (%v)", waited.Round(time.Second), err)
+		if !ok || zs.Error == "" {
+			e.log.Warn("zone not read: its files keep changing", "zone", name, "for", waited.Round(time.Second), "err", err)
+		}
+		zs.Error = msg
+		return
+	}
+	e.log.Debug("zone read put off: its files are being written", "zone", name, "err", err)
+}
+
+// RescanSoon reports whether a zone's read was put off less than
+// MaxDeferral ago, so the next scan should come after DeferredRescan.
+func (e *Engine) RescanSoon() bool {
+	for _, since := range e.deferred {
+		if e.Now().Sub(since) < MaxDeferral {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) putCache(name string, p *prepared) {
@@ -617,6 +672,9 @@ func (e *Engine) pushZones(ctx context.Context) error {
 			}
 			var err error
 			p, err = e.prepare(ctx, ref)
+			if errors.Is(err, source.ErrUnsettled) {
+				continue // being written: the next scan reads it (D-46)
+			}
 			if err != nil {
 				zs.Error = err.Error()
 				e.log.Warn("zone not read for push", "zone", name, "err", err)
@@ -858,6 +916,9 @@ func (e *Engine) Run(ctx context.Context) error {
 			}
 			e.Scan(ctx, e.NeedsFullScan())
 			nextScan = e.Now().Add(e.interval())
+			if soon := e.Now().Add(DeferredRescan); e.RescanSoon() && soon.Before(nextScan) {
+				nextScan = soon
+			}
 		}
 		e.Cycle(ctx)
 		e.RunRequestedCheck(ctx)

@@ -2,17 +2,21 @@
 #
 # The agent reads zone data and the panel's owner file (through POSIX ACL
 # read entries granted by `paneldns-agent enrol`) and connects out to
-# PanelDNS over HTTPS. It writes only to /var/lib/paneldns-agent (but not
-# its accounts/ directory, the accounts helper's), opens no listening
-# socket, and runs with no capabilities.
+# PanelDNS over HTTPS. It never reads named.conf, which may hold keys: root
+# writes the zone list it reads (paneldns-agent-zones.service, D-45). It
+# writes only to /var/lib/paneldns-agent (but not its accounts/, zonelist/
+# and owners/ directories, the root helpers'), opens no listening socket, and
+# runs with no capabilities.
 #
 # Local additions (written by enrol, `paneldns-agent update-units` and
 # `fix-acls` run by hand, when needed) go in
 # /etc/systemd/system/paneldns-agent.service.d/: 10-paneldns-network.conf
 # with IPAddressAllow= for the addresses in a denied range this server needs
 # (the PowerDNS API, the resolvers in /etc/resolv.conf, PanelDNS itself),
-# and 20-paneldns-home.conf with ProtectHome=read-only where zone data lives
-# under /home (HestiaCP). Spec 7.9; docs/DECISIONS.md D-21.
+# 20-paneldns-home.conf with ProtectHome=read-only where zone data lives
+# under /home (HestiaCP), and 30-paneldns-named-keys.conf with
+# InaccessiblePaths= for named's config files that hold a key (D-45).
+# Spec 7.9; docs/DECISIONS.md D-21.
 
 [Unit]
 Description=PanelDNS agent (Panel Sync)
@@ -41,15 +45,18 @@ PrivateDevices=yes
 ReadWritePaths=/var/lib/paneldns-agent
 StateDirectory=paneldns-agent
 StateDirectoryMode=0700
-# The accounts helper's export (D-41): the agent reads it and never writes
-# it. Root's 0750 already; read-only here as well, so the agent can't rename
-# the directory away either. "-": absent on a tarball install until the
-# helper first runs.
+# The accounts helper's export (D-41), the zone list (D-45) and CyberPanel's
+# owner export (D-47): the agent reads them and never writes them. Root's 0750 already; read-only here as
+# well, so the agent can't rename the directories away either. "-": absent
+# on a tarball install until the helpers first run.
 ReadOnlyPaths=-/var/lib/paneldns-agent/accounts
+ReadOnlyPaths=-/var/lib/paneldns-agent/zonelist
+ReadOnlyPaths=-/var/lib/paneldns-agent/owners
 # Defence in depth on top of the ACLs: key material the agent must never
 # read. A leading "-" ignores paths that don't exist on this server.
 InaccessiblePaths=-/etc/rndc.key -/etc/bind/rndc.key -/etc/named/rndc.key -/etc/rndc.conf -/etc/bind/rndc.conf
 InaccessiblePaths=-/var/named/chroot/etc/rndc.key -/var/named/run-root/etc/rndc.key
+InaccessiblePaths=-/var/named/chroot/etc/rndc.conf -/var/named/run-root/etc/rndc.conf
 InaccessiblePaths=-/etc/powerdns/pdns.conf -/etc/pdns/pdns.conf -/etc/powerdns/pdns.d -/etc/pdns/pdns.d
 
 # Privileges: none.

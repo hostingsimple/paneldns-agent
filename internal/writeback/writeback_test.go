@@ -2,19 +2,13 @@ package writeback
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
-	"net/http"
-	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/hostingsimple/paneldns-agent/internal/protocol"
-	"github.com/hostingsimple/paneldns-agent/internal/source"
 	"github.com/hostingsimple/paneldns-agent/internal/zonefile"
 )
 
@@ -322,6 +316,50 @@ func TestRunnerWithoutOwnerFileRefuses(t *testing.T) {
 	}
 }
 
+// A panel this version can't write to answers unsupported (D-36), even
+// though it has no owner file (Plesk) and whatever the edit holds: before
+// the fix the owner check answered not_owner first. Nothing is read, made or
+// counted against the caps.
+func TestRunnerUnsupportedPanel(t *testing.T) {
+	ctx := context.Background()
+	api := &fakeAPI{}
+	reads := 0
+	r := &Runner{
+		API: api, Apply: Unsupported{Panel: "plesk"},
+		Read:  func(context.Context, string) (*zonefile.Canonical, error) { reads++; return canon(t, zoneText), nil },
+		Store: &Store{Path: filepath.Join(t.TempDir(), StoreFile)},
+	}
+	bad := edit("create", nil, &protocol.WritebackRecord{Name: "sub", Type: "NS", Content: "ns.example.net", TTL: 300})
+	bad.ID = 8
+	api.pull = []protocol.Writeback{createShop(t), bad}
+	if n, err := r.Run(ctx); err != nil || n != 2 {
+		t.Fatalf("run: %d %v", n, err)
+	}
+	for _, res := range api.acks[0] {
+		if res.Status != protocol.WritebackFailed || res.Code != CodeUnsupported || !strings.Contains(res.Message, "plesk") {
+			t.Errorf("result %+v, want failed/unsupported", res)
+		}
+	}
+	if reads != 0 {
+		t.Errorf("the zone was read %d times for an unsupported panel", reads)
+	}
+	if !r.Store.Take("mapped.example", time.Now()) {
+		t.Error("an unsupported edit counted against the zone's cap")
+	}
+
+	// The root helper's path answers the same, without its record (replay
+	// set and caps) being asked.
+	admits := 0
+	res := ApplyOne(ctx, createShop(t), nil, r.Read, Unsupported{Panel: "plesk"}, time.Now(),
+		func(protocol.Writeback, time.Time) error { admits++; return nil })
+	if res.Status != protocol.WritebackFailed || res.Code != CodeUnsupported {
+		t.Fatalf("ApplyOne: %+v", res)
+	}
+	if admits != 0 || reads != 0 {
+		t.Fatalf("an unsupported edit reached the helper's record (%d) or read the zone (%d)", admits, reads)
+	}
+}
+
 func TestCPanelCalls(t *testing.T) {
 	ctx := context.Background()
 	var calls [][]string
@@ -371,38 +409,6 @@ func TestCPanelCalls(t *testing.T) {
 	}
 	if _, err := cp.Apply(ctx, edit("create", nil, &protocol.WritebackRecord{Name: "x", Type: "A", Content: "192.0.2.1", TTL: 300})); err == nil || !strings.Contains(err.Error(), "Invalid zone") {
 		t.Fatalf("refusal: %v", err)
-	}
-}
-
-func TestPowerDNSReplace(t *testing.T) {
-	var body map[string]any
-	var method, path, key string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		method, path, key = r.Method, r.URL.EscapedPath(), r.Header.Get("X-API-Key")
-		b, _ := io.ReadAll(r.Body)
-		json.Unmarshal(b, &body)
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer srv.Close()
-	keyFile := filepath.Join(t.TempDir(), "key")
-	os.WriteFile(keyFile, []byte("secret\n"), 0o600)
-	p := &source.PowerDNS{BaseURL: srv.URL, KeyFile: keyFile, CheckListener: func(string) error { return nil }}
-	c := canon(t, zoneText)
-	a := PowerDNSApplier{
-		Read: func(context.Context, string) (*zonefile.Canonical, error) { return c, nil },
-		Replace: func(ctx context.Context, zone, owner, typ string, ttl int, rdata []string) error {
-			return p.ReplaceRRSet(ctx, source.ZoneRef{Name: zone}, owner, typ, ttl, rdata)
-		},
-	}
-	w := edit("create", nil, &protocol.WritebackRecord{Name: "@", Type: "A", Content: "192.0.2.11", TTL: 300})
-	if _, err := a.Apply(context.Background(), w); err != nil {
-		t.Fatal(err)
-	}
-	set := body["rrsets"].([]any)[0].(map[string]any)
-	recs := set["records"].([]any)
-	if method != http.MethodPatch || path != "/api/v1/servers/localhost/zones/mapped.example." || key != "secret" ||
-		set["changetype"] != "REPLACE" || set["name"] != "mapped.example." || len(recs) != 2 {
-		t.Fatalf("PATCH %s %s %q %+v", method, path, key, set)
 	}
 }
 

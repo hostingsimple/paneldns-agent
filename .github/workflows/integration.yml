@@ -72,13 +72,18 @@ jobs:
       - name: readers against named-compilezone, named and PowerDNS
         run: go test -tags integration -count=1 -v ./internal/integration/
 
-      - name: zone access through ACLs only (rndc key unreadable)
+      # D-45: the agent never reads named.conf or the rndc key; root writes the
+      # zone list it reads (export-zones), and the agent reads the zone files
+      # through their ACLs.
+      - name: zone access through ACLs only (named.conf and rndc key unreadable)
         run: |
           set -eu
           go test -c -tags integration -o "$RUNNER_TEMP/integration.test" ./internal/integration/
           go build -o "$RUNNER_TEMP/aclplan" ./tools/aclplan
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/paneldns-agent" ./cmd/paneldns-agent
           sudo install -m 0755 "$RUNNER_TEMP/integration.test" /usr/local/bin/paneldns-integration.test
           sudo install -m 0755 "$RUNNER_TEMP/aclplan" /usr/local/bin/paneldns-aclplan
+          sudo install -m 0755 "$RUNNER_TEMP/paneldns-agent" /usr/bin/paneldns-agent
           sudo useradd --system --no-create-home --shell /usr/sbin/nologin paneldns-agent
           sudo mkdir -p /srv/acl/inc /srv/acl/keys
           sed 's#@DIR@#/srv/acl#g' internal/integration/testdata/named.conf.in | sudo tee /srv/acl/named.conf >/dev/null
@@ -91,9 +96,17 @@ jobs:
           printf 'PANELDNS_URL=https://app.example.com\nZONES_FILE=/srv/acl/named.conf\n' | sudo tee /srv/acl/paneldns-agent.conf >/dev/null
           sudo paneldns-aclplan /srv/acl/paneldns-agent.conf | tee "$RUNNER_TEMP/acl.sh"
           sudo sh -x "$RUNNER_TEMP/acl.sh"
+          if grep -q 'named.conf\|rndc.key' "$RUNNER_TEMP/acl.sh"; then
+            echo "the ACL plan grants named.conf or the rndc key"; exit 1
+          fi
           getfacl -R /srv/acl 2>/dev/null | head -60 || true
+          sudo install -d -m 0700 -o paneldns-agent -g paneldns-agent /srv/acl-state
+          sudo paneldns-agent prepare-state --state-dir /srv/acl-state
+          sudo paneldns-agent export-zones --no-units --config /srv/acl/paneldns-agent.conf --state-dir /srv/acl-state
+          sudo stat -c '%a %U %G %n' /srv/acl-state/zonelist /srv/acl-state/zonelist/zones.json
           cd /
-          sudo -u paneldns-agent env PANELDNS_ACL_TEST_CONF=/srv/acl/named.conf /usr/local/bin/paneldns-integration.test -test.run TestACLAccess -test.v
+          sudo -u paneldns-agent env PANELDNS_ACL_TEST_CONF=/srv/acl/named.conf PANELDNS_ACL_TEST_LIST=/srv/acl-state/zonelist/zones.json \
+            /usr/local/bin/paneldns-integration.test -test.run TestACLAccess -test.v
 
       # cPanel creates new zone files with mode 0600, so the agent can't read
       # them (DECISIONS D-30); here /srv/acl also holds named.conf and
@@ -173,20 +186,59 @@ jobs:
           addzone new2.example.org
           readable /srv/acl/new2.example.org.db
           hasacl /srv/acl/new2.example.org.db 'mask::r--'
-          # A file replaced by a new inode (as cPanel's rebuilddnsconfig does
-          # with named.conf) loses its ACL; the watcher restores it.
-          sudo cp /srv/acl/named.conf /srv/acl/named.conf.new
-          sudo setfacl -b /srv/acl/named.conf.new
-          sudo chmod 0600 /srv/acl/named.conf.new
-          sudo mv /srv/acl/named.conf.new /srv/acl/named.conf
-          readable /srv/acl/named.conf
+          # A zone file replaced by a new inode (cPanel's dnsadmin writes one
+          # anew on every edit) loses its ACL; the watcher restores it.
+          sudo cp /srv/acl/new2.example.org.db /srv/acl/new2.example.org.db.new
+          sudo setfacl -b /srv/acl/new2.example.org.db.new
+          sudo chmod 0600 /srv/acl/new2.example.org.db.new
+          sudo mv /srv/acl/new2.example.org.db.new /srv/acl/new2.example.org.db
+          readable /srv/acl/new2.example.org.db
           sleep 8 # let the watcher's follow-up run finish
           sudo journalctl -u paneldns-agent-acl.service --no-pager | tail -20
           systemctl is-active paneldns-agent-acl.path
           systemctl is-enabled paneldns-agent-acl.path
-          if sudo -u paneldns-agent cat /srv/acl/rndc.key >/dev/null 2>&1; then
-            echo "the agent can read rndc.key"; exit 1
-          fi
+          for f in /srv/acl/rndc.key /srv/acl/named.conf; do
+            if sudo -u paneldns-agent cat "$f" >/dev/null 2>&1; then
+              echo "the agent can read $f"; exit 1
+            fi
+          done
           systemd-analyze security paneldns-agent-acl.service --no-pager || true
+
+      # D-45: the zone list helper's units rewrite the list when named.conf
+      # changes; the agent reads the list, never named.conf.
+      - name: the zone list helper units follow named.conf by themselves
+        run: |
+          set -euo pipefail
+          . packaging/ci/acl-addzone.sh
+          sudo install -m 0644 packaging/systemd/paneldns-agent-zones.path packaging/systemd/paneldns-agent-zones.service \
+            packaging/systemd/paneldns-agent-zones.timer /usr/lib/systemd/system/
+          sudo systemd-analyze verify /usr/lib/systemd/system/paneldns-agent-zones.path /usr/lib/systemd/system/paneldns-agent-zones.service \
+            /usr/lib/systemd/system/paneldns-agent-zones.timer
+          sudo install -d -m 0700 -o paneldns-agent -g paneldns-agent /var/lib/paneldns-agent
+          sudo paneldns-agent prepare-state
+          # By hand, export-zones writes the list and the watch list, and reloads systemd.
+          sudo paneldns-agent export-zones
+          cat /etc/systemd/system/paneldns-agent-zones.path.d/watch.conf
+          grep -qx 'PathChanged=/srv/acl' /etc/systemd/system/paneldns-agent-zones.path.d/watch.conf
+          sudo systemctl enable --now paneldns-agent-zones.path paneldns-agent-zones.timer
+          systemctl status paneldns-agent-zones.path --no-pager
+          listed() { # $1 = zone; waits up to 30s for the list to name it
+            for _ in $(seq 1 30); do
+              if sudo -u paneldns-agent grep -q "\"$1\"" /var/lib/paneldns-agent/zonelist/zones.json; then return 0; fi
+              sleep 1
+            done
+            sudo journalctl -u paneldns-agent-zones.service --no-pager | tail -40
+            echo "the zone list helper did not list $1"; return 1
+          }
+          addzone new3.example.org
+          listed new3.example.org
+          # The ACL watcher, still enabled from the step above, gives the agent the new file.
+          for _ in $(seq 1 30); do sudo -u paneldns-agent cat /srv/acl/new3.example.org.db >/dev/null 2>&1 && break; sleep 1; done
+          sudo stat -c '%a %U %G %n' /var/lib/paneldns-agent/zonelist /var/lib/paneldns-agent/zonelist/zones.json
+          if sudo grep -q 'secret\|rndc-key' /var/lib/paneldns-agent/zonelist/zones.json; then
+            echo "the zone list holds key material"; exit 1
+          fi
+          systemd-analyze security paneldns-agent-zones.service --no-pager || true
           cd /
-          sudo -u paneldns-agent env PANELDNS_ACL_TEST_CONF=/srv/acl/named.conf /usr/local/bin/paneldns-integration.test -test.run TestACLAccess -test.v
+          sudo -u paneldns-agent env PANELDNS_ACL_TEST_CONF=/srv/acl/named.conf PANELDNS_ACL_TEST_LIST=/var/lib/paneldns-agent/zonelist/zones.json \
+            /usr/local/bin/paneldns-integration.test -test.run TestACLAccess -test.v

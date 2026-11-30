@@ -77,9 +77,13 @@ type Loader struct {
 	MaxDepth int
 
 	Includes []Include
+	// Patterns are the include patterns with wildcards met (host paths):
+	// a file created later that matches one is read by named on its next
+	// reload, so the zone list helper watches their directories.
+	Patterns []string
 	// InlineKeys are key statements in files that also hold other
-	// configuration (or in the main named.conf): files the agent must
-	// read, so it would see the secret (docs/DECISIONS.md D-22).
+	// configuration (or in the main named.conf). Only root reads named.conf
+	// since D-45; enrol reports them.
 	InlineKeys []KeyRef
 
 	main  string
@@ -199,6 +203,7 @@ func (l *Loader) expandIncludes(stmts []*Stmt, baseDir string, depth int, seen m
 			pattern := l.HostPath(s.Args[1], baseDir)
 			paths := []string{pattern}
 			if strings.ContainsAny(s.Args[1], "*?[") && l.Glob != nil {
+				l.Patterns = append(l.Patterns, pattern)
 				m, err := l.Glob(pattern)
 				if err != nil {
 					return nil, fmt.Errorf("%s:%d: include pattern: %v", s.File, s.Line, err)

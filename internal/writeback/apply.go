@@ -95,31 +95,6 @@ func indexOf(s []string, v string) int {
 	return -1
 }
 
-// PowerDNSApplier writes through the local PowerDNS API (plain PowerDNS,
-// CyberPanel): one RRset REPLACE with the set after the edit. It runs as
-// the agent user, with the API key the agent already reads zones with.
-type PowerDNSApplier struct {
-	Read    func(ctx context.Context, zone string) (*zonefile.Canonical, error)
-	Replace func(ctx context.Context, zone, owner, typ string, ttl int, rdata []string) error
-}
-
-// Apply implements Applier.
-func (a PowerDNSApplier) Apply(ctx context.Context, w protocol.Writeback) (bool, error) {
-	c, err := a.Read(ctx, w.Zone)
-	if err != nil {
-		return false, err
-	}
-	set, ttl, err := NewSet(c, w)
-	if err != nil {
-		return false, err
-	}
-	owner, _ := Owner(w.Name, w.Zone)
-	return false, a.Replace(ctx, w.Zone, owner, strings.ToUpper(w.Type), ttl, set)
-}
-
-// Results implements Applier.
-func (PowerDNSApplier) Results() []protocol.WritebackResult { return nil }
-
 // Spool directories under the state directory: the agent writes checked
 // edits to InboxDir; the root helper (apply-writebacks) makes them and
 // writes each result to OutboxDir.
@@ -202,6 +177,10 @@ func readSmall(p string) ([]byte, error) {
 type Spool struct {
 	state, wb, inbox *safefs.Dir
 	uid, gid         int
+
+	// Removed, when set, is told of every inbox entry Edits removes unread:
+	// its name (the edit's id) and why, never its content.
+	Removed func(name, reason string)
 }
 
 // SpooledEdit is one edit read from the inbox.
@@ -295,9 +274,15 @@ func (s *Spool) Edits() ([]SpooledEdit, error) {
 	}
 	var out []SpooledEdit
 	for _, n := range names {
-		w, ok := s.read(n)
-		if !ok {
-			s.inbox.Remove(n)
+		w, reason := s.read(n)
+		if reason != "" {
+			err := s.inbox.Remove(n)
+			if err != nil {
+				reason += fmt.Sprintf("; not removed: %v", err)
+			}
+			if s.Removed != nil {
+				s.Removed(n, reason)
+			}
 			continue
 		}
 		out = append(out, SpooledEdit{Writeback: w, name: n})
@@ -308,21 +293,36 @@ func (s *Spool) Edits() ([]SpooledEdit, error) {
 	return out, nil
 }
 
-func (s *Spool) read(name string) (protocol.Writeback, bool) {
+// read returns the spooled edit, or why it is refused ("" when it isn't).
+// The reason never quotes the entry's content.
+func (s *Spool) read(name string) (protocol.Writeback, string) {
 	var w protocol.Writeback
 	f, fi, err := s.inbox.Open(name)
 	if err != nil {
-		return w, false
+		return w, fmt.Sprintf("can't be opened (a link, or not a file): %v", err)
 	}
 	defer f.Close()
-	if !fi.IsRegular() || fi.UID != s.uid || fi.Nlink != 1 || fi.Size > MaxSpoolFile {
-		return w, false
+	switch {
+	case !fi.IsRegular():
+		return w, "not a regular file"
+	case fi.UID != s.uid:
+		return w, fmt.Sprintf("owned by uid %d, not the agent user", fi.UID)
+	case fi.Nlink != 1:
+		return w, fmt.Sprintf("has %d links", fi.Nlink)
+	case fi.Size > MaxSpoolFile:
+		return w, fmt.Sprintf("larger than %d bytes", MaxSpoolFile)
 	}
 	b, err := safefs.ReadAllLimit(f, MaxSpoolFile, name)
-	if err != nil || json.Unmarshal(b, &w) != nil || spoolName(w.ID) != name {
-		return w, false
+	if err != nil {
+		return w, "can't be read"
 	}
-	return w, true
+	if json.Unmarshal(b, &w) != nil {
+		return w, "not an edit (doesn't parse)"
+	}
+	if spoolName(w.ID) != name {
+		return w, fmt.Sprintf("holds edit %d, not the one its name says", w.ID)
+	}
+	return w, ""
 }
 
 // Take removes a spooled edit: before it is made, so it is made at most once.

@@ -16,6 +16,18 @@ if [ -d "$acc" ]; then
 		if cat "$acc/account-emails.json" >/dev/null 2>&1; then echo "read accounts ok"; else echo "read accounts denied"; fi
 	fi
 fi
+# The zone list helper's directory (D-45), and named.conf, which only that
+# helper may read.
+zl=/var/lib/paneldns-agent/zonelist
+if [ -d "$zl" ]; then
+	if touch "$zl/.ci-probe" 2>/dev/null; then echo "write zonelist ok"; rm -f "$zl/.ci-probe"; else echo "write zonelist denied"; fi
+	if [ -f "$zl/zones.json" ]; then
+		if cat "$zl/zones.json" >/dev/null 2>&1; then echo "read zonelist ok"; else echo "read zonelist denied"; fi
+	fi
+fi
+if [ -e /etc/named.conf ]; then
+	if cat /etc/named.conf >/dev/null 2>&1 && [ -s /etc/named.conf ]; then echo "read named.conf ok"; else echo "read named.conf denied"; fi
+fi
 if ls /home >/dev/null 2>&1; then echo "list /home ok"; else echo "list /home denied"; fi
 if [ -e /etc/rndc.key ]; then
 	if cat /etc/rndc.key >/dev/null 2>&1 && [ -s /etc/rndc.key ]; then echo "read rndc.key ok"; else echo "read rndc.key denied"; fi

@@ -1,0 +1,16 @@
+# paneldns-agent-zones.timer: rewrites the agent's zone list every ten
+# minutes (docs/DECISIONS.md D-45), a safety net for a change the path unit
+# missed (an include in a directory it doesn't watch yet). The helper writes
+# the list only when it changed. Enrol enables it with the path unit.
+
+[Unit]
+Description=PanelDNS agent: rewrite the zone list from named.conf every ten minutes
+Documentation=https://github.com/hostingsimple/paneldns-agent/blob/main/docs/INSTALL.md
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=10min
+RandomizedDelaySec=1min
+
+[Install]
+WantedBy=timers.target

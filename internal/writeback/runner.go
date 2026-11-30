@@ -151,6 +151,9 @@ func (r *Runner) one(ctx context.Context, w protocol.Writeback) *protocol.Writeb
 	if r.Store.Seen(w.ID) {
 		return failed(w, fail(CodeReplayed, "this edit was already handled"))
 	}
+	if res := unsupported(ctx, r.Apply, w); res != nil {
+		return res
+	}
 	if res := Verify(ctx, w, r.Owners, r.Read, r.now()); res != nil {
 		return res
 	}
@@ -168,6 +171,20 @@ func (r *Runner) one(ctx context.Context, w protocol.Writeback) *protocol.Writeb
 		return nil
 	}
 	return result(w, protocol.WritebackApplied, "", "")
+}
+
+// unsupported answers an edit on a panel this version can't write to
+// (D-36: they answer unsupported) before anything else is looked at. Those
+// panels have no owner file (Plesk, measured on Plesk Obsidian 18.0.82), so
+// the owner check would otherwise answer not_owner and the edit would never
+// reach the Unsupported applier; nor is the zone read or a cap counted for it.
+func unsupported(ctx context.Context, a Applier, w protocol.Writeback) *protocol.WritebackResult {
+	u, ok := a.(Unsupported)
+	if !ok {
+		return nil
+	}
+	_, err := u.Apply(ctx, w)
+	return applyFailed(w, err)
 }
 
 func applyFailed(w protocol.Writeback, err error) *protocol.WritebackResult {
@@ -197,6 +214,9 @@ func Verify(ctx context.Context, w protocol.Writeback, owners Owners, read func(
 		return failed(w, fail(CodeNotOwner, "the panel doesn't list %s as the zone's owner", w.Owner))
 	}
 	c, err := read(ctx, w.Zone)
+	if errors.Is(err, ErrZoneChanging) {
+		return result(w, protocol.WritebackConflict, "", "the zone is being changed on the panel right now; try the edit again")
+	}
 	if err != nil {
 		return failed(w, fail(CodeRefusedByPanel, "the zone can't be read: %v", err))
 	}
@@ -212,6 +232,9 @@ func Verify(ctx context.Context, w protocol.Writeback, owners Owners, read func(
 // made: the root helper's own replay set and caps (HelperStore.Admit), so a
 // refusal there means the panel is never touched.
 func ApplyOne(ctx context.Context, w protocol.Writeback, owners Owners, read func(context.Context, string) (*zonefile.Canonical, error), a Applier, now time.Time, admit func(protocol.Writeback, time.Time) error) protocol.WritebackResult {
+	if res := unsupported(ctx, a, w); res != nil {
+		return *res
+	}
 	if res := Verify(ctx, w, owners, read, now); res != nil {
 		return *res
 	}

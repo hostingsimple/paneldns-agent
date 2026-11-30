@@ -1,0 +1,89 @@
+# paneldns-agent-zones.service: writes the zone list the agent reads
+# (docs/DECISIONS.md D-45). Started by paneldns-agent-zones.path when
+# named.conf, an include or /etc/paneldns-agent.conf changes, by
+# paneldns-agent-zones.timer every ten minutes, and by enrol.
+#
+# Runs `paneldns-agent export-zones` as root, the only reader of named.conf:
+# it may hold keys (stock Plesk writes its rndc key in named.conf), so the
+# agent user is never given access to it. The helper parses named.conf and
+# its includes and writes, per primary zone of the view the agent reads, the
+# zone's name, its zone file, journal and the options that change
+# named-compilezone's output, plus named's directory and pid file, to
+# /var/lib/paneldns-agent/zonelist/zones.json. Never a key, a secret,
+# controls or any other statement. The agent still reads the zone files
+# themselves, through the read ACLs enrol grants on the zone directories.
+#
+# The list has a directory of its own, root:paneldns-agent 0750, the file
+# root:paneldns-agent 0640 (as the accounts export's, D-41): this helper
+# writes it, the agent user reads it and can't change it. The rest of the
+# state directory is the agent's, 0700, and stays read-only here; without
+# CAP_DAC_OVERRIDE the helper can only search it.
+#
+# Local additions written by enrol, update-units and export-zones run by
+# hand: ProtectHome=read-only, only where named's configuration is under a
+# home directory, in
+# /etc/systemd/system/paneldns-agent-zones.service.d/watch.conf.
+
+[Unit]
+Description=PanelDNS agent: write the zone list from named.conf
+Documentation=https://github.com/hostingsimple/paneldns-agent/blob/main/docs/INSTALL.md
+# Each run waits --settle first, so starts are spaced out on their own; the
+# default start limit would only drop events.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+# --settle: let the panel finish writing named.conf, and pass again while
+# the list keeps changing.
+ExecStart=/usr/bin/paneldns-agent export-zones --settle 2s --no-units
+TimeoutStartSec=5min
+User=root
+# The agent's group: what the helper creates gets it, so the agent user can
+# read the list with no CAP_CHOWN here.
+Group=paneldns-agent
+# CAP_DAC_READ_SEARCH reads named.conf and its includes whatever their mode
+# (0640 root:named), and searches the agent's 0700 state directory to reach
+# zonelist/. Nothing else.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+AmbientCapabilities=
+NoNewPrivileges=yes
+UMask=0077
+# The directory is root:paneldns-agent 0750, made by the package
+# (paneldns-agent prepare-state). Not StateDirectory=: the agent user owns the
+# directory around it, and systemd follows a link left at the name when it
+# sets its mode and owner (D-42). "-": a missing directory leaves the helper
+# a read-only filesystem, and export-zones says so.
+ProtectSystem=strict
+ReadWritePaths=-/var/lib/paneldns-agent/zonelist
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+# "none" needs systemd 249; 239 (RHEL 8) ignores it and would leave AF_UNIX,
+# and so systemd's root-only private socket, open to this root service.
+# The first line is an allow-list 239 understands (AF_INET in a private
+# network namespace with nothing but loopback); "none" then empties it on
+# 249 and later, as for paneldns-agent-acl.service. docs/DECISIONS.md D-38.
+RestrictAddressFamilies=AF_INET
+RestrictAddressFamilies=none
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryMax=256M
+TasksMax=16
+Nice=10

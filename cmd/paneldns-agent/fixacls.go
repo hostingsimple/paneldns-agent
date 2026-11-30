@@ -51,6 +51,7 @@ type fixOptions struct {
 	maxPasses int
 	noUnits   bool // the watcher: never rewrite unit files, only report
 	noWatch   bool // enrol: it writes the drop-ins itself
+	stripOnly bool // the package's upgrade step: only take the agent's entries away (D-45)
 	out       io.Writer
 	sleep     func(time.Duration)
 	plan      func(config.Config) (*enrol.ACLPlan, error)
@@ -62,6 +63,7 @@ func cmdFixACLs(args []string, stdout, stderr io.Writer) int {
 	configPath := fs.String("config", config.DefaultPath, "config file")
 	settle := fs.Duration("settle", 0, "wait this long before each pass, and pass again while files keep needing a fix (the watcher unit)")
 	noUnits := fs.Bool("no-units", false, "don't rewrite the ACL watcher's drop-ins; report when they are out of date (the watcher unit)")
+	stripOnly := fs.Bool("strip-only", false, "only remove the agent's entries from named.conf, its includes and key files; grant nothing (the package's upgrade step)")
 	if fs.Parse(args) != nil {
 		return 2
 	}
@@ -79,7 +81,7 @@ func cmdFixACLs(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "paneldns-agent fix-acls:", err)
 		return 1
 	}
-	return runFixACLs(cfg, uid, fixOptions{settle: *settle, maxPasses: 5, noUnits: *noUnits, out: stdout})
+	return runFixACLs(cfg, uid, fixOptions{settle: *settle, maxPasses: 5, noUnits: *noUnits, stripOnly: *stripOnly, out: stdout})
 }
 
 // runFixACLs re-grants the agent's read access where it was lost. With a
@@ -111,7 +113,7 @@ func runFixACLs(cfg config.Config, uid uint32, o fixOptions) int {
 			fmt.Fprintln(o.out, "fix-acls: working out read access:", err)
 			return 1
 		}
-		res := o.fix(plan, enrol.FixOptions{UID: uid})
+		res := o.fix(plan, enrol.FixOptions{UID: uid, StripOnly: o.stripOnly})
 		fixed = append(fixed, res.Fixed...)
 		fine = res.Fine
 		failed = append(failed, res.Errors...)
@@ -210,7 +212,9 @@ func syncWatchUnits(w enrol.WatchList, out io.Writer, reload bool) (changed bool
 	if !changed {
 		return false, nil
 	}
-	fmt.Fprintf(out, "ACL watcher drop-ins updated: watching %s\n", strings.Join(w.Watch, " "))
+	if len(w.Watch) > 0 { // a PowerDNS API source has no files to watch
+		fmt.Fprintf(out, "ACL watcher drop-ins updated: watching %s\n", strings.Join(w.Watch, " "))
+	}
 	if !reload {
 		return true, nil
 	}

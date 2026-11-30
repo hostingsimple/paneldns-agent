@@ -13,6 +13,7 @@ import (
 
 	"github.com/hostingsimple/paneldns-agent/internal/config"
 	"github.com/hostingsimple/paneldns-agent/internal/protocol"
+	"github.com/hostingsimple/paneldns-agent/internal/writeback"
 	"github.com/hostingsimple/paneldns-agent/internal/zonefile"
 )
 
@@ -30,6 +31,10 @@ type readZoneOutput struct {
 	Lines []string `json:"lines"`
 }
 
+// changingMarker starts read-zone's error when the zone's files kept
+// changing for the whole wait (writeback.ErrZoneChanging, D-46).
+const changingMarker = "changing:"
+
 // Caps on what the helper takes from the child.
 const (
 	maxReadZoneOutput = 4 * protocol.MaxZoneTextBytes
@@ -46,8 +51,9 @@ var zoneArgRe = regexp.MustCompile(`^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?(?:\
 func cmdReadZone(args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("read-zone", stderr)
 	configPath := fs.String("config", config.DefaultPath, "config file")
+	stateDir := fs.String("state-dir", config.StateDir, "state directory (its zone list, D-45)")
 	if fs.Parse(args) != nil || fs.NArg() != 1 {
-		fmt.Fprintln(stderr, "usage: paneldns-agent read-zone [--config FILE] ZONE")
+		fmt.Fprintln(stderr, "usage: paneldns-agent read-zone [--config FILE] [--state-dir DIR] ZONE")
 		return 2
 	}
 	if geteuid() == 0 {
@@ -64,12 +70,17 @@ func cmdReadZone(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "read-zone:", err)
 		return 1
 	}
-	src, err := newSource(cfg)
+	src, err := newSource(cfg, *stateDir)
 	if err != nil {
 		fmt.Fprintln(stderr, "read-zone:", err)
 		return 1
 	}
 	c, err := zoneReader(src)(context.Background(), zone)
+	if errors.Is(err, writeback.ErrZoneChanging) {
+		// The helper answers the edit conflict on this marker (D-46).
+		fmt.Fprintln(stderr, "read-zone:", changingMarker, err)
+		return 1
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, "read-zone:", err)
 		return 1
@@ -89,6 +100,9 @@ func parseReadZone(stdout, stderr []byte, runErr error) (*zonefile.Canonical, er
 		msg := childMessage(stderr)
 		if msg == "" {
 			msg = childMessage([]byte(runErr.Error()))
+		}
+		if rest, ok := strings.CutPrefix(msg, changingMarker); ok {
+			return nil, fmt.Errorf("%w (%s)", writeback.ErrZoneChanging, strings.TrimSpace(rest))
 		}
 		return nil, errors.New(msg)
 	}
