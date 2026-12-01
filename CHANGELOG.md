@@ -4,7 +4,11 @@ All notable changes to this project are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] (1.0.0)
+## [1.0.0] - 2026-12-01
+
+The first stable release. It adds no new panel support over 0.1.14; it fixes what the ISPConfig and
+Virtualmin lab retest found, and was checked again on both panels (4,000 zone-list exports during
+live ISPConfig rewrites, none short).
 
 From the ISPConfig and Virtualmin lab retest of 0.1.14 (ISPConfig 3.3 and Virtualmin on Debian
 12, BIND 9.18).
