@@ -43,7 +43,9 @@ install there.
    watchers stopped.
 2. `paneldns-agent run` (the systemd unit) scans the zones every `INTERVAL` seconds, pushes
    changed zones and deletions, sends a heartbeat, and every `RESYNC` seconds sends a full
-   inventory of names and content hashes.
+   inventory of names and content hashes. A zone is reported deleted only when two listings at
+   least 10 seconds apart both lack it, and the zone list is made only from a named.conf that
+   held still while root read it (docs/DECISIONS.md D-48).
 3. `paneldns-agent --check` is a read-only self-test: config and file modes, the zone source and
    view, the first five zones read and hashed, zones the agent can't read, the owner file,
    PanelDNS reachability, certificate, key, IP allowlist, clock skew, version, and whether this
@@ -52,6 +54,8 @@ install there.
    `--json` gives the report as JSON. Run as root, it re-runs itself as `paneldns-agent`, so it
    shows the service's own access. `--upload` also sends the report to PanelDNS (the server's
    page, **Self-check**), where **Request a self-check** asks the running service for one.
+   Before enrolment, run as root, it shows the panel enrol detects and the values enrol would
+   write, and checks those instead of the shipped template's.
 
 ## What it reads
 
@@ -60,7 +64,8 @@ install there.
   `file`. The agent never reads named.conf or its includes, which may hold keys (stock Plesk writes
   its rndc key there): a root helper, `paneldns-agent export-zones`, parses them and writes a zone
   list with each zone's name, file, journal and reader options and nothing else
-  (`/var/lib/paneldns-agent/zonelist/zones.json`, D-45). Each changed zone is read with `named-compilezone` (journal applied, `$INCLUDE`
+  (`/var/lib/paneldns-agent/zonelist/zones.json`, D-45), only from a read during which named.conf
+  and its includes held still (D-48). Each changed zone is read with `named-compilezone` (journal applied, `$INCLUDE`
   and `$GENERATE` expanded, the zone's own `check-names` and integrity options), or with the
   built-in parser when `named-compilezone` isn't installed.
 - **PowerDNS** (`ZONE_SOURCE=powerdns-api`): the local HTTP API on a loopback address, zone list
@@ -196,6 +201,7 @@ the agent.
 | `internal/zonefile/` | RFC 1035 zone-file parser and the DNSSEC/private-type strip list |
 | `internal/source/` | Zone sources: BIND (the zone list + `named-compilezone`) and the PowerDNS local API |
 | `internal/zonelist/` | The zone list root writes from named.conf for the agent (D-45): build, check, write by descriptor |
+| `internal/filestamp/` | What the settle checks compare about a file: size, times, device, inode (D-46, D-48) |
 | `internal/filter/` | System zones and `EXCLUDE` patterns |
 | `internal/engine/` | Scan, change detection, batching, retries, inventory, heartbeat |
 | `internal/backoff/` | Exponential backoff with full jitter |

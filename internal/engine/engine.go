@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/hostingsimple/paneldns-agent/internal/backoff"
@@ -126,6 +127,10 @@ type Engine struct {
 	// deferred holds the zones whose read was put off because their files
 	// were being written (source.ErrUnsettled, D-46), with when that began.
 	deferred map[string]time.Time
+	// missing holds the zones the last listing lacked that are not yet
+	// reported deleted (D-48), with the start of the first scan that lacked
+	// them.
+	missing map[string]time.Time
 }
 
 // Bounds on a zone whose files are being written (D-46). It is read again
@@ -136,6 +141,15 @@ const (
 	DeferredRescan = 10 * time.Second
 	MaxDeferral    = 5 * time.Minute
 )
+
+// DeletionConfirm (D-48): a zone that disappears from the listing is
+// reported deleted only when a later listing, of a scan that starts at least
+// this long after the first scan that lacked it, still lacks it. Until then
+// it keeps its state: it stays in inventories and is neither pushed nor
+// deleted. A zone list made while a panel rewrote named.conf in place could
+// otherwise lack every zone in it for one listing. The confirming scan comes
+// DeferredRescan after the first, not a whole interval later.
+const DeletionConfirm = DeferredRescan
 
 // CheckRequestInterval is the shortest time between two requested
 // self-checks: a server that keeps asking gets one every 10 minutes.
@@ -161,7 +175,8 @@ func New(cfg Config, src source.Source, api API, owners Owners, st *state.State,
 	}
 	return &Engine{
 		cfg: cfg, src: src, api: api, owners: owners, log: log, st: st,
-		refs: map[string]source.ZoneRef{}, cache: map[string]*prepared{}, deferred: map[string]time.Time{},
+		refs: map[string]source.ZoneRef{}, cache: map[string]*prepared{},
+		deferred: map[string]time.Time{}, missing: map[string]time.Time{},
 		inventoryDue: true, needEpoch: cfg.NeedEpoch, keyPending: cfg.KeyPending,
 		Now: time.Now,
 	}
@@ -302,6 +317,7 @@ func (e *Engine) scan(ctx context.Context, full bool, start time.Time) error {
 			e.inventoryDue = true
 		}
 		delete(e.st.Deletions, name)
+		delete(e.missing, name)
 		if e.owners != nil {
 			owner, _ := e.owners.Owner(name)
 			if zs.Acked != "" && owner != zs.Owner {
@@ -344,8 +360,10 @@ func (e *Engine) scan(ctx context.Context, full bool, start time.Time) error {
 			e.inventoryDue = true
 		}
 		delete(e.st.Deletions, name)
+		delete(e.missing, name)
 		e.dropCache(name)
 	}
+	var gone []string
 	for name, zs := range e.st.Zones {
 		if _, ok := present[name]; ok {
 			continue
@@ -353,6 +371,18 @@ func (e *Engine) scan(ctx context.Context, full bool, start time.Time) error {
 		if _, ok := excluded[name]; ok {
 			continue
 		}
+		// D-48: gone from one listing is not yet deleted.
+		since, seen := e.missing[name]
+		if !seen {
+			e.missing[name] = start
+			e.dropCache(name)
+			gone = append(gone, name)
+			continue
+		}
+		if start.Sub(since) < DeletionConfirm {
+			continue
+		}
+		delete(e.missing, name)
 		if zs.Acked != "" {
 			e.st.Deletions[name] = true
 		}
@@ -361,6 +391,11 @@ func (e *Engine) scan(ctx context.Context, full bool, start time.Time) error {
 		}
 		delete(e.st.Zones, name)
 		e.dropCache(name)
+	}
+	if len(gone) > 0 {
+		sort.Strings(gone)
+		e.log.Info("zones not in the listing; each is reported deleted if the next listing still lacks it",
+			"count", len(gone), "zones", limitNames(gone, 10))
 	}
 	for name := range e.deferred {
 		if _, ok := present[name]; !ok {
@@ -375,6 +410,14 @@ func (e *Engine) scan(ctx context.Context, full bool, start time.Time) error {
 	e.refs = present
 	e.listing = listing
 	return nil
+}
+
+// limitNames joins up to n names, and says how many more there are.
+func limitNames(names []string, n int) string {
+	if len(names) <= n {
+		return strings.Join(names, " ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(names[:n], " "), len(names)-n)
 }
 
 // putOff leaves a zone whose files are being written as it was (its last
@@ -399,8 +442,13 @@ func (e *Engine) putOff(name string, zs *state.Zone, err error) {
 }
 
 // RescanSoon reports whether a zone's read was put off less than
-// MaxDeferral ago, so the next scan should come after DeferredRescan.
+// MaxDeferral ago, or a zone missing from the listing waits for a second
+// listing to agree (D-48), so the next scan should come after
+// DeferredRescan.
 func (e *Engine) RescanSoon() bool {
+	if len(e.missing) > 0 {
+		return true
+	}
 	for _, since := range e.deferred {
 		if e.Now().Sub(since) < MaxDeferral {
 			return true
@@ -664,12 +712,12 @@ func (e *Engine) pushZones(ctx context.Context) error {
 	}
 	for _, name := range names {
 		zs := e.st.Zones[name]
+		ref, ok := e.refs[name]
+		if !ok {
+			continue // not in the last listing (D-48: may be deleted)
+		}
 		p := e.cache[name]
 		if p == nil || p.hash != zs.Hash {
-			ref, ok := e.refs[name]
-			if !ok {
-				continue
-			}
 			var err error
 			p, err = e.prepare(ctx, ref)
 			if errors.Is(err, source.ErrUnsettled) {

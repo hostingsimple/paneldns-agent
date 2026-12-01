@@ -14,7 +14,11 @@ package engine
 //	runuser -u paneldns-agent -- ./engine-lab -test.v -test.run LabWatch -test.timeout 0
 //
 // It reads ZONE_SOURCE, ZONES_FILE, CHROOT, VIEW, INTERVAL and EXCLUDE from
-// PANELDNS_LAB_CONFIG (default /etc/paneldns-agent.conf) and runs for
+// PANELDNS_LAB_CONFIG (default /etc/paneldns-agent.conf) and, as the agent
+// does, takes the zones from the zone list the root helper writes in
+// PANELDNS_LAB_STATE_DIR (default /var/lib/paneldns-agent; run
+// `paneldns-agent export-zones` as root first): the agent user never reads
+// named.conf (D-45), which is 0640 root:bind on most servers. It runs for
 // PANELDNS_LAB_DURATION (default 5m), printing every inventory, zone push
 // and deletion with the time it was sent. Make the panel's changes while it
 // runs and compare the times.
@@ -32,6 +36,7 @@ import (
 	"github.com/hostingsimple/paneldns-agent/internal/config"
 	"github.com/hostingsimple/paneldns-agent/internal/protocol"
 	"github.com/hostingsimple/paneldns-agent/internal/source"
+	"github.com/hostingsimple/paneldns-agent/internal/zonelist"
 )
 
 type labAPI struct {
@@ -62,6 +67,17 @@ func (a labAPI) Deletions(ctx context.Context, r *protocol.DeletionsRequest) (*p
 	return a.fakeAPI.Deletions(ctx, r)
 }
 
+// labSource is the BIND source as the agent builds it (newSource in
+// cmd/paneldns-agent): zones from the root helper's zone list.
+func labSource(cfg config.Config) *source.BIND {
+	stateDir := os.Getenv("PANELDNS_LAB_STATE_DIR")
+	if stateDir == "" {
+		stateDir = config.StateDir
+	}
+	return &source.BIND{ConfFile: cfg.ZonesFile, Chroot: cfg.Chroot, View: cfg.View, ZoneList: zonelist.Path(stateDir),
+		Settle: time.Duration(cfg.ZoneSettle) * time.Second}
+}
+
 func TestLabWatch(t *testing.T) {
 	path := os.Getenv("PANELDNS_LAB_CONFIG")
 	if path == "" {
@@ -80,7 +96,7 @@ func TestLabWatch(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	src := &source.BIND{ConfFile: cfg.ZonesFile, Chroot: cfg.Chroot, View: cfg.View, Settle: time.Duration(cfg.ZoneSettle) * time.Second}
+	src := labSource(cfg)
 	api := labAPI{fakeAPI: newAPI(), t: t}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	interval := time.Duration(cfg.Interval) * time.Second
@@ -127,7 +143,7 @@ func TestLabReadLoop(t *testing.T) {
 	fmt.Sscan(os.Getenv("PANELDNS_LAB_READS"), &n)
 	fmt.Sscan(os.Getenv("PANELDNS_LAB_MIN_RECORDS"), &minRecords)
 	gap, _ := time.ParseDuration(os.Getenv("PANELDNS_LAB_GAP")) // between reads
-	src := &source.BIND{ConfFile: cfg.ZonesFile, Chroot: cfg.Chroot, View: cfg.View, Settle: time.Duration(cfg.ZoneSettle) * time.Second}
+	src := labSource(cfg)
 	ctx := context.Background()
 	accepted, putOff, failed := 0, 0, 0
 	for i := 0; i < n; i++ {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -44,8 +46,17 @@ func cmdCheck(args []string, stdout, stderr io.Writer) int {
 	zone := fs.String("zone", "", "print the canonical text and hash of one zone")
 	asJSON := fs.Bool("json", false, "write the report as JSON")
 	upload := fs.Bool("upload", false, "also send the report to PanelDNS (shown on the server's page)")
+	preEnrolArg := fs.String("pre-enrol", "", "(set by --check run as root before enrolment) what enrol would detect")
 	if fs.Parse(args) != nil {
 		return 2
+	}
+	var pre *check.PreEnrol
+	if *preEnrolArg != "" {
+		var err error
+		if pre, err = decodePreEnrol(*preEnrolArg); err != nil {
+			fmt.Fprintln(stderr, "--pre-enrol:", err)
+			return 2
+		}
 	}
 	if *upload && *zone != "" {
 		fmt.Fprintln(stderr, "--upload can't be used with --zone: a zone's text is never uploaded")
@@ -59,7 +70,15 @@ func cmdCheck(args []string, stdout, stderr io.Writer) int {
 		if err := repairState(*stateDir, stderr); err != nil {
 			fmt.Fprintln(stderr, "warning:", err)
 		}
-		code, err := checkAsAgent(stdout, stderr, args)
+		// Before enrolment, root runs enrol's detection (it reads what the
+		// agent user can't) and the check run as the agent user reports and
+		// checks what enrol would write, not the shipped template.
+		childArgs := args
+		if pre == nil && *zone == "" && !enrolled(*stateDir) {
+			pre = preEnrolReport(*configPath, *stateDir)
+			childArgs = append(slices.Clone(args), "--pre-enrol", encodePreEnrol(pre))
+		}
+		code, err := checkAsAgent(stdout, stderr, childArgs)
 		if err == nil {
 			return code
 		}
@@ -69,7 +88,7 @@ func cmdCheck(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintf(stderr, "warning: user %s not found, so --check runs as root and can't show the service's access\n", enrol.User)
 	}
-	env := buildCheckEnv(*configPath, *stateDir)
+	env := buildCheckEnv(*configPath, *stateDir, pre)
 	env.Zone = *zone
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -118,7 +137,7 @@ func requestedCheck(log *slog.Logger, configPath, stateDir string) func(ctx cont
 	return func(ctx context.Context) {
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
-		env := buildCheckEnv(configPath, stateDir)
+		env := buildCheckEnv(configPath, stateDir, nil)
 		env.Requested = true
 		res := check.Run(ctx, env)
 		if err := uploadCheck(ctx, env, res, protocol.CheckTriggerRequested); err != nil {
@@ -130,12 +149,13 @@ func requestedCheck(log *slog.Logger, configPath, stateDir string) func(ctx cont
 }
 
 // buildCheckEnv loads each piece on its own, so one missing piece is a
-// reported failure rather than an early exit.
-func buildCheckEnv(configPath, stateDir string) check.Env {
+// reported failure rather than an early exit. Before enrolment (pre set),
+// the config's detected values are the ones enrol would write.
+func buildCheckEnv(configPath, stateDir string, pre *check.PreEnrol) check.Env {
 	env := check.Env{
 		ConfigPath: configPath, StateDir: stateDir,
 		Stat: statFile, OpenCheck: check.DefaultOpenCheck, Lookup: check.DefaultLookup,
-		Hostname: host.Hostname(), Guard: netguard.Current(),
+		Hostname: host.Hostname(), Guard: netguard.Current(), PreEnrol: pre,
 	}
 	if unitsSupported {
 		env.Systemctl = func(args ...string) (string, error) {
@@ -149,7 +169,7 @@ func buildCheckEnv(configPath, stateDir string) check.Env {
 		}
 		env.CgroupUnified = cgroupUnified
 	}
-	cfg, err := config.Load(configPath)
+	cfg, err := loadCheckConfig(configPath, pre)
 	if err != nil {
 		env.ConfigErr = err
 		return env
@@ -199,4 +219,82 @@ func buildCheckEnv(configPath, stateDir string) check.Env {
 	env.ServerDate = client.ServerDate
 	env.Upload = client.CheckReport
 	return env
+}
+
+// enrolled reports whether stateDir holds an identity (enrol wrote it).
+func enrolled(stateDir string) bool {
+	_, err := os.Stat(filepath.Join(stateDir, state.IdentityFile))
+	return err == nil
+}
+
+// loadCheckConfig loads the config, with the values enrol would write in
+// place of the file's before enrolment.
+func loadCheckConfig(configPath string, pre *check.PreEnrol) (config.Config, error) {
+	if pre == nil || len(pre.Values) == 0 {
+		return config.Load(configPath)
+	}
+	b, err := os.ReadFile(configPath)
+	if err != nil {
+		return config.Config{}, err
+	}
+	cfg, err := config.Parse(config.SetValues(string(b), pre.Values))
+	if err != nil {
+		return config.Config{}, fmt.Errorf("%s with the values enrol would write: %w", configPath, err)
+	}
+	return cfg, nil
+}
+
+// detectForCheck is enrol's detection (a seam for tests).
+var detectForCheck = func() (enrol.Detected, error) { return enrol.DetectAll() }
+
+// preEnrolReport runs, as root, the detection enrol runs, and reads the
+// detected named.conf as the zone list helper does, for --check before
+// enrolment. It never holds the PowerDNS API key.
+func preEnrolReport(configPath, stateDir string) *check.PreEnrol {
+	p := &check.PreEnrol{Panel: panelName()}
+	d, err := detectForCheck()
+	if err != nil {
+		p.DetectErr = err.Error()
+		return p
+	}
+	p.Notes = d.Notes
+	p.Values = enrol.PlannedValues(d, stateDir)
+	if d.ZoneSource != config.SourceBIND {
+		return p
+	}
+	cfg, err := loadCheckConfig(configPath, p)
+	if err != nil {
+		p.ZonesErr = err.Error()
+		return p
+	}
+	lst, err := buildZoneList(cfg)
+	switch {
+	case err != nil:
+		p.ZonesErr = err.Error()
+	case lst.Error != "":
+		p.ZonesErr = lst.Error
+	default:
+		p.Zones, p.View = len(lst.Zones), lst.ViewUsed
+	}
+	return p
+}
+
+// encodePreEnrol is the --pre-enrol argument: JSON in base64, so nothing in
+// it (a path with "$" or "%" in a note) is expanded by systemd-run on the
+// way to the check run as the agent user.
+func encodePreEnrol(p *check.PreEnrol) string {
+	b, _ := json.Marshal(p)
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+func decodePreEnrol(arg string) (*check.PreEnrol, error) {
+	b, err := base64.StdEncoding.DecodeString(arg)
+	if err != nil {
+		return nil, err
+	}
+	p := &check.PreEnrol{}
+	if err := json.Unmarshal(b, p); err != nil {
+		return nil, err
+	}
+	return p, nil
 }

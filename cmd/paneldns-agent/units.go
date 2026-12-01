@@ -281,8 +281,8 @@ func updateUnits(cfg config.Config, plan *enrol.ACLPlan, out io.Writer, reload b
 	// reads it now. A list that can't be made leaves the drop-ins as they are.
 	zw, zok := enrol.ZoneWatch{}, true
 	if cfg.ZoneSource == config.SourceBIND {
-		lst := buildZoneList(cfg)
-		zw, zok = enrol.PlanZoneWatch(lst), lst.Error == ""
+		lst, err := buildZoneList(cfg)
+		zw, zok = enrol.PlanZoneWatch(lst), err == nil && lst.Error == ""
 	}
 	zchanged := false
 	if zok {

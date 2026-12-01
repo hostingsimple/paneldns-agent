@@ -45,8 +45,8 @@ func withUnits(t *testing.T) (calls *[]string) {
 	zonesPathDropIn = filepath.Join(dir, "paneldns-agent-zones.path.d", "watch.conf")
 	zonesServiceDropIn = filepath.Join(dir, "paneldns-agent-zones.service.d", "watch.conf")
 	// Root's read of named.conf: no named.conf here unless a test sets one.
-	buildZoneList = func(cfg config.Config) *zonelist.List {
-		return &zonelist.List{Format: zonelist.Format, ZonesFile: cfg.ZonesFile, Error: "no named.conf in tests"}
+	buildZoneList = func(cfg config.Config) (*zonelist.List, error) {
+		return &zonelist.List{Format: zonelist.Format, ZonesFile: cfg.ZonesFile, Error: "no named.conf in tests"}, nil
 	}
 	t.Cleanup(func() { zonesPathDropIn, zonesServiceDropIn, buildZoneList = oldZP, oldZS, oldB })
 	unitsSupported = true

@@ -293,7 +293,11 @@ func TestDeletionAndReappearance(t *testing.T) {
 	step(t, e, c)
 	api.reset()
 	delete(src.zones, "example.net")
-	step(t, e, c)
+	step(t, e, c) // D-48: one listing without it is not yet a deletion
+	if len(api.deletions) != 0 || len(e.State().Deletions) != 0 {
+		t.Fatalf("deleted after one listing: %+v", api.deletions)
+	}
+	step(t, e, c) // the second agrees
 	if len(api.deletions) != 1 || api.deletions[0].Deletions[0].Name != "example.net" {
 		t.Fatalf("deletions %+v", api.deletions)
 	}
@@ -304,6 +308,7 @@ func TestDeletionAndReappearance(t *testing.T) {
 	api.reset()
 	api.fail = &protocol.APIError{Path: "/x", Err: errors.New("connection refused")}
 	delete(src.zones, "example.com")
+	step(t, e, c)
 	step(t, e, c)
 	if !e.State().Deletions["example.com"] {
 		t.Fatal("deletion not queued while offline")
@@ -458,10 +463,15 @@ func TestGuards(t *testing.T) {
 	if hb := api.heartbeats; len(hb) == 0 || hb[len(hb)-1].Errors[0].Code != "scan_failed" {
 		t.Fatalf("heartbeat should report the scan error: %+v", hb)
 	}
-	// named running and really empty: deletions go out.
+	// named running and really empty: deletions go out once a second
+	// listing agrees (D-48).
 	src.running = source.RunningYes
 	api.reset()
 	c.add(time.Hour)
+	step(t, e, c)
+	if len(api.deletions) != 0 {
+		t.Fatalf("deletions after one empty listing %+v", api.deletions)
+	}
 	step(t, e, c)
 	if len(api.deletions) != 1 || len(api.deletions[0].Deletions) != 2 {
 		t.Fatalf("deletions %+v", api.deletions)

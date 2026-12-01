@@ -175,7 +175,33 @@ type Env struct {
 	// count).
 	Requested bool
 	Now       func() time.Time
+	// PreEnrol is set before enrolment, by a --check run as root: what
+	// enrol would detect and write. The config's zone source and owner
+	// file are then the detected ones, not the shipped template's.
+	PreEnrol *PreEnrol
 }
+
+// PreEnrol is what --check, run as root on a server not yet enrolled,
+// found with enrol's own detection (root reads what the agent user can't:
+// pdns.conf, named.conf, /proc). It is handed to the check run as the agent
+// user; it holds no secret (never the PowerDNS API key, only the path
+// enrol would copy it to).
+type PreEnrol struct {
+	Panel string `json:"panel"`
+	// Values are the config values enrol would write (enrol.PlannedValues).
+	Values    map[string]string `json:"values,omitempty"`
+	Notes     []string          `json:"notes,omitempty"`
+	DetectErr string            `json:"detect_error,omitempty"`
+	// Zones is the number of primary zones in the view read, from the
+	// detected named.conf as root reads it for the zone list; ZonesErr is
+	// why it couldn't be read.
+	Zones    int    `json:"zones"`
+	View     string `json:"view,omitempty"`
+	ZonesErr string `json:"zones_error,omitempty"`
+}
+
+// plannedKeys are the values enrol detects, in the order shown.
+var plannedKeys = []string{"ZONE_SOURCE", "ZONES_FILE", "CHROOT", "PDNS_API_URL", "PDNS_API_KEY_FILE", "OWNERS_FILE"}
 
 // Run performs the checks.
 func Run(ctx context.Context, env Env) *Result {
@@ -196,16 +222,89 @@ func Run(ctx context.Context, env Env) *Result {
 		return r
 	}
 	checkConfig(r, env)
+	checkPreEnrol(r, env)
 	listing := checkBackend(ctx, r, env, cfg)
-	checkACLWatcher(r, env, listing)
-	checkZoneList(r, env, listing)
-	checkUnitDropIns(r, env, cfg, listing)
+	if env.PreEnrol == nil {
+		checkACLWatcher(r, env, listing)
+		checkZoneList(r, env, listing)
+		checkUnitDropIns(r, env, cfg, listing)
+	}
 	checkSandbox(r, env)
 	checkGuard(r, env)
 	checkOwners(r, env, listing)
 	checkLastRun(r, env)
 	checkServer(ctx, r, env, cfg, listing)
 	return r
+}
+
+// checkPreEnrol reports, before enrolment, the panel and the values enrol
+// would write: the rest of the report checks those, not the template's.
+func checkPreEnrol(r *Result, env Env) {
+	p := env.PreEnrol
+	if p == nil {
+		return
+	}
+	r.add("enrol", Info, "not enrolled yet; detected panel: %s", p.Panel)
+	if p.DetectErr != "" {
+		r.add("enrol", Fail, "enrol would stop here: detecting the zone source: %s", p.DetectErr)
+		return
+	}
+	var vals []string
+	for _, k := range plannedKeys {
+		v, ok := p.Values[k]
+		if !ok {
+			continue
+		}
+		if v == "" {
+			v = `""`
+		}
+		vals = append(vals, k+"="+v)
+	}
+	r.add("enrol", Info, "enrol would set %s in %s (checked below in place of the file's values)", strings.Join(vals, " "), env.ConfigPath)
+	for _, n := range p.Notes {
+		r.add("enrol", Info, "%s", n)
+	}
+	r.add("enrol", Info, "enrol also grants the zone files' read ACLs, writes the zone list and the unit drop-ins, and starts the helpers: those are checked after it")
+}
+
+// preEnrolZones reports the zones before enrolment, when the agent can't
+// list them yet: a BIND source has no zone list until enrol runs
+// export-zones, a PowerDNS API source no copy of the API key. It reports
+// false when the source lists as usual.
+func preEnrolZones(r *Result, env Env, cfg config.Config) bool {
+	p := env.PreEnrol
+	if p.DetectErr != "" {
+		r.add("zones", Info, "not checked: enrol's detection found no zone source (see [enrol])")
+		return true
+	}
+	switch b := env.Source.(type) {
+	case *source.BIND:
+		if _, err := os.Stat(b.ZoneList); err == nil {
+			return false // export-zones was run by hand: list as usual
+		}
+		if p.ZonesErr != "" {
+			r.add("zones", Fail, "reading %s as root: %s", cfg.ZonesFile, p.ZonesErr)
+			return true
+		}
+		view := ""
+		if p.View != "" {
+			view = ", view " + p.View
+		}
+		r.add("zones", OK, "%s read as root: %d primary zones%s", cfg.ZonesFile, p.Zones, view)
+		how := "ZONES_FILE=" + cfg.ZonesFile
+		if cfg.Chroot != "" {
+			how += " CHROOT=" + cfg.Chroot
+		}
+		r.add("zones", Info, "the agent reads its zones from the zone list root writes (%s), written at enrol; to write it now, as root set %s in %s and run paneldns-agent export-zones", b.ZoneList, how, env.ConfigPath)
+		return true
+	case *source.PowerDNS:
+		if _, err := os.Stat(cfg.PDNSAPIKeyFile); err == nil {
+			return false
+		}
+		r.add("zones", Info, "backend powerdns-api: %s; enrol copies the API key from pdns.conf to %s, and the zones are checked after it", cfg.PDNSAPIURL, cfg.PDNSAPIKeyFile)
+		return true
+	}
+	return false
 }
 
 func checkConfig(r *Result, env Env) {
@@ -242,6 +341,9 @@ func checkConfig(r *Result, env Env) {
 func checkBackend(ctx context.Context, r *Result, env Env, cfg config.Config) *source.Listing {
 	if env.Source == nil {
 		r.add("zones", Fail, "no zone source")
+		return nil
+	}
+	if env.PreEnrol != nil && preEnrolZones(r, env, cfg) {
 		return nil
 	}
 	listing, err := env.Source.List(ctx)
@@ -536,6 +638,10 @@ func checkLastRun(r *Result, env Env) {
 }
 
 func checkServer(ctx context.Context, r *Result, env Env, cfg config.Config, listing *source.Listing) {
+	if env.PreEnrol != nil && env.IdentErr != nil {
+		r.add("panel sync", Info, "not enrolled yet: as root run paneldns-agent enrol --url URL --code - (the URL and code are on PanelDNS's Add server page)")
+		return
+	}
 	if env.IdentErr != nil {
 		r.add("panel sync", Fail, "%v", env.IdentErr)
 		return

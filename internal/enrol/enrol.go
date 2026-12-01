@@ -99,18 +99,8 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	vals := map[string]string{
-		"PANELDNS_URL": strings.TrimRight(o.URL, "/"),
-		"ZONE_SOURCE":  d.ZoneSource,
-		"OWNERS_FILE":  d.OwnersFile,
-	}
-	switch d.ZoneSource {
-	case config.SourceBIND:
-		vals["ZONES_FILE"], vals["CHROOT"] = d.ZonesFile, d.Chroot
-	case config.SourcePowerDNSAPI:
-		vals["PDNS_API_URL"] = d.PDNSAPIURL
-		vals["PDNS_API_KEY_FILE"] = filepath.ToSlash(filepath.Join(o.StateDir, "pdns-api-key"))
-	}
+	vals := PlannedValues(d, o.StateDir)
+	vals["PANELDNS_URL"] = strings.TrimRight(o.URL, "/")
 	newText := config.SetValues(text, vals)
 	cfg, err := config.Parse(newText)
 	if err != nil {
@@ -208,6 +198,24 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 		}
 	}
 	return res, nil
+}
+
+// PlannedValues are the config values enrol writes for what it detected
+// (all but PANELDNS_URL, which is --url); --check before enrol shows and
+// checks them in place of the shipped template's.
+func PlannedValues(d Detected, stateDir string) map[string]string {
+	vals := map[string]string{
+		"ZONE_SOURCE": d.ZoneSource,
+		"OWNERS_FILE": d.OwnersFile,
+	}
+	switch d.ZoneSource {
+	case config.SourceBIND:
+		vals["ZONES_FILE"], vals["CHROOT"] = d.ZonesFile, d.Chroot
+	case config.SourcePowerDNSAPI:
+		vals["PDNS_API_URL"] = d.PDNSAPIURL
+		vals["PDNS_API_KEY_FILE"] = filepath.ToSlash(filepath.Join(stateDir, "pdns-api-key"))
+	}
+	return vals
 }
 
 // writeConfig writes the config file 0640 root:paneldns-agent.

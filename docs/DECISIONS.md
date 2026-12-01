@@ -1915,3 +1915,85 @@ write-back helper runs CyberPanel's CLI as root, which trusts whatever the `cybe
 change in CyberPanel's site-packages; CyberPanel itself runs that code as root. Owners lag
 CyberPanel by up to five minutes: an edit for a website moved to another account in that time is
 checked against the old owner.
+
+## D-48 named.conf read only when it holds still; a zone gone from one listing is not yet deleted (D-14, D-45, D-46)
+
+**Finding** (ISPConfig and Virtualmin lab retest of 0.1.14, 2026-12-01; ISPConfig 3.3 and
+Virtualmin on Debian 12). ISPConfig rewrites `/etc/bind/named.conf.local`, where it declares every
+zone it manages, *in place* on each DNS change: the file is truncated and written again, not
+written to a temporary file and renamed. `export-zones` (D-45) read named.conf and its includes
+with no check that they held still, so a read in the truncated moment would write a zone list
+without any of ISPConfig's zones. The agent's empty-inventory guard (spec 7.4) only stops a
+listing that lost its zones while named is *not* running, so on a healthy server the agent would
+have reported every one of those zones deleted, until the next helper run or full scan put them
+back. 2,537 back-to-back `export-zones` runs over 55 rewrites didn't catch the moment (the rewrite
+takes well under a millisecond), but nothing ruled it out. Virtualmin writes zone files to a
+temporary file and renames it into place, twice per edit about 20 ms apart; D-46's settle window
+and re-stat already cover that.
+
+**Decision.**
+
+- **The zone list helper reads named.conf only when it holds still.** Each config file (named.conf
+  and every include) is stamped (size, mtime, ctime, device, inode; `internal/filestamp`, shared
+  with D-46) just before it is first read, and every include pattern's matches are noted; after the
+  parse every file is stamped again and every pattern matched again. Any difference, a file that
+  appeared or went away included, means the read is discarded (`zonelist.ErrUnsettled`), as does a
+  config file changed less than a settle window ago: `ZONE_SETTLE`, but never under 1 s
+  (`ZONE_SETTLE=0` turns the window off for zone files only: a truncated named.conf that looks the
+  same before and after its read is caught only by the window). The helper waits what the read
+  asks for (until the file has been still for the window, or the window after a change during the
+  read) and reads again, for up to 30 s in all. If named.conf never holds still that long, the zone
+  list written last is kept and the helper says so; the path unit runs it again on the panel's
+  next write, and the timer within ten minutes. With no list written yet it writes nothing and
+  fails. `update-units` leaves the watch list as it is on such a read, and `--check` before
+  enrolment reports it.
+- **A zone that disappears is reported deleted only when a second listing agrees.** The engine
+  keeps a zone that is missing from a listing as it was (its hash and acknowledgement, so it stays
+  in inventories, and the heartbeat's zone count) and neither pushes nor deletes it; the next scan
+  comes `DeferredRescan` (10 s) later instead of a whole `INTERVAL`, and only if that listing, of a
+  scan starting at least `DeletionConfirm` (10 s) after the first, still lacks the zone is it
+  reported deleted (and dropped from the next inventory). A zone back in the listing in between is
+  as if it had never gone. This is the agent's side of what PanelDNS's own settle window does with
+  deletions: one observation of an absence is not a deletion. It also covers a list written from a
+  named.conf whose writer paused mid-write for longer than the window, which no window can tell
+  from a finished one.
+
+**Alternatives.** Watching ISPConfig's own lock, or its cron's run, would tie the helper to one
+panel's internals. Making the engine compare the zone list's own write time (two listings of the
+same zones.json agree trivially) needs a format change the agent and helper would have to agree on
+during upgrades; the time between the two listings plus the helper's own check gives the same
+protection. A longer deletion delay would only delay real deletions further; 10 s is above the
+helper's settle wait (2 s) and the window (3 s by default).
+
+**Tests.** `internal/zonelist`: a named.conf.local truncated between its stamp and its read and
+written back before the re-stat is discarded with nothing written; a file truncated before its
+stamp (same before and after) is held by the window, and read once still for it; a clock set back
+doesn't hold it; an include pattern gaining a file during the read and an include removed after
+its read are changes; a simulated ISPConfig writing named.conf.local back in pieces at random
+moments during 3,000 reads (seeded, every interleaving reachable): every list fit to write has every
+zone. `cmd`: `export-zones` reads again after the wait asked for, keeps the list written last when
+named.conf never holds still (unchanged, byte for byte), writes nothing and fails with no list yet.
+`internal/engine`: twenty zones gone from one listing (with an inventory due) are neither deleted
+nor left out of the inventory, and back in the next listing nothing is deleted; two listings at
+least `DeletionConfirm` apart delete, one sooner doesn't; a missing zone waiting to be pushed is not
+pushed from the cache.
+
+**Also from the retest.**
+
+- `--check` before enrolment (run as root, no identity yet) now runs enrol's own detection as root
+  (`enrol.DetectAll`, which reads pdns.conf, named.conf and `/proc`), shows the detected panel and
+  the values enrol would write (`enrol.PlannedValues`: `ZONE_SOURCE`, `ZONES_FILE`, `CHROOT`,
+  `PDNS_API_URL`, `PDNS_API_KEY_FILE`, `OWNERS_FILE`; never the PowerDNS API key), and checks those
+  in place of the shipped template's. Root also reads the detected named.conf as the zone list
+  helper would and passes on only the zone count, the view or the error; the check run as the agent
+  user gets all of it as one base64 argument, so nothing in it is expanded by `systemd-run`. The
+  template's `OWNERS_FILE=/etc/userdomains` (cPanel's) is no longer a failure on other panels, nor
+  `ZONES_FILE=/etc/named.conf` on Debian, whose named reads `/etc/bind/named.conf`; the ACL
+  watcher, the zone list helper, the unit drop-ins and the enrolment itself are not checked
+  before enrol sets them up. `export-zones` run by hand before enrolment with a `ZONES_FILE` that
+  doesn't exist also names the named.conf enrol detects (the list it writes still says
+  named.conf can't be read; the helper's unit, `--no-units`, doesn't run the detection).
+- The lab harness (`internal/engine/panel_lab_test.go`, build tag `lab`) reads zones as the agent
+  does, from the root helper's zone list (`PANELDNS_LAB_STATE_DIR`), not by parsing named.conf as
+  the agent user, which worked only where named.conf is 0644. `TestLabWriteback` expects the
+  documented answer on panels the agent doesn't write to (failed, `unsupported`; D-36).

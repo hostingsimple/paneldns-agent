@@ -4,6 +4,55 @@ All notable changes to this project are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.0] - 2026-12-01
+
+The first stable release. It adds no new panel support over 0.1.14; it fixes what the ISPConfig and
+Virtualmin lab retest found, and was checked again on both panels (4,000 zone-list exports during
+live ISPConfig rewrites, none short).
+
+From the ISPConfig and Virtualmin lab retest of 0.1.14 (ISPConfig 3.3 and Virtualmin on Debian
+12, BIND 9.18).
+
+### Fixed
+
+- **The zone list is made only from a named.conf that held still (D-48).** ISPConfig rewrites
+  `/etc/bind/named.conf.local`, where it declares its zones, in place (truncate, then write) on
+  every DNS change. `export-zones` now stamps named.conf and every include (size, mtime, ctime,
+  inode) before reading it and again after the parse, notes what each include pattern matched,
+  and uses the read only when nothing changed and every file has been still for the settle window
+  (`ZONE_SETTLE`, at least 1 s). Otherwise it reads again after a short wait; if named.conf keeps
+  changing for 30 s it keeps the zone list it wrote last and logs a warning (with no list yet it
+  writes nothing). A read in the truncated moment would have given a list without ISPConfig's
+  zones. Not seen in 2,537 runs over 55 rewrites on the lab box, but not ruled out either.
+- **A zone is reported deleted only when two listings agree (D-48).** A zone missing from one
+  listing keeps its state (it stays in inventories and is neither pushed nor deleted), the next
+  scan comes 10 s later rather than a whole `INTERVAL`, and only a listing at least 10 s after the
+  first that still lacks it reports the deletion. A zone back in between is as if it had never
+  gone.
+- **`--check` before enrolment checks what enrol would set up.** Run as root on a server not yet
+  enrolled, it runs enrol's own detection, shows the panel and the values enrol would write
+  (`ZONE_SOURCE`, `ZONES_FILE`, `CHROOT`, `OWNERS_FILE`, the PowerDNS API address), reads the
+  detected named.conf as root (the number of zones), and checks those values instead of the shipped
+  template's. The template's `OWNERS_FILE=/etc/userdomains` (cPanel's) is no longer reported as
+  failing on other panels, nor `ZONES_FILE=/etc/named.conf` on Debian; the ACL watcher, the zone
+  list helper and the enrolment itself are not checked before enrol sets them up, and the hint for
+  writing the zone list names the detected named.conf.
+- `export-zones` run by hand before enrolment, with a `ZONES_FILE` that doesn't exist (the
+  template's `/etc/named.conf` on Debian), also names the named.conf enrol detects (the zone list
+  it writes still says named.conf can't be read, and the helper's unit doesn't run the detection).
+- The lab harness (`-tags lab`) reads zones from the root helper's zone list, as the agent does,
+  rather than parsing named.conf as the agent user (which worked only where named.conf is 0644),
+  and its write-back test expects the documented answer on panels the agent doesn't write to
+  (failed, `unsupported`).
+
+### Documentation
+
+- INSTALL.md: ISPConfig servers (zone files `/etc/bind/pri.<zone>`, changes applied by its
+  once-a-minute cron, named.conf.local rewritten in place, `"` refused in TXT, `\` written
+  unescaped) and Virtualmin servers (`/var/lib/bind/<zone>.hosts` declared in named.conf.local,
+  each edit a temporary file renamed into place twice about 20 ms apart, `"` in TXT not escaped
+  and so served as several strings); `--check` before enrolment.
+
 ## [0.1.14] - 2026-11-30
 
 Measured on a Plesk lab server (Plesk Obsidian 18.0.82.5, Debian 12, BIND 9.18 chrooted in
