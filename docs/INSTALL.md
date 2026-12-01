@@ -123,6 +123,13 @@ who sends it to PanelDNS first enrols a key of their own; enrol warns when it ge
 way. `PANELDNS_ENROL_CODE` works too, but not through `sudo VAR=value`, which puts it back on a
 command line.
 
+Before enrolling, `sudo paneldns-agent --check` shows what enrol would do on this server: the
+panel it detects and the values it would write to `/etc/paneldns-agent.conf` (`ZONE_SOURCE`,
+`ZONES_FILE`, `CHROOT`, `OWNERS_FILE`, the PowerDNS API address), and it checks those rather than
+the shipped template's: named.conf read as root (the number of zones in the view the agent would
+sync), the owner file, the agent's sandbox and address guard. The read ACLs, the zone list helper
+and the unit drop-ins are set up by enrol and checked by `--check` after it.
+
 [`packaging/install.sh`](../packaging/install.sh) runs the same commands, refuses a key with a
 different fingerprint, and can enrol in one go. Download it, read it, then run it as root; never
 pipe it into a shell.
@@ -182,6 +189,42 @@ file of its own; a server set up that way keeps working, and the move can stay o
 Plesk has no owner file, so zones are sent without an owner; portal edits are answered
 `unsupported`, and `export-accounts` reads no account emails there.
 
+## ISPConfig servers
+
+Measured on ISPConfig 3.3 (Debian 12, BIND 9.18). Nothing to configure: enrol detects
+`/etc/bind/named.conf`.
+
+- ISPConfig declares its zones in `/etc/bind/named.conf.local` and writes each zone to
+  `/etc/bind/pri.<zone>` (mode `0640 root:bind`; the agent reads it through its ACL).
+- A change made in the panel reaches the zone file only when ISPConfig's server cron runs, once a
+  minute, so it reaches PanelDNS up to a minute plus `INTERVAL` after it was made.
+- ISPConfig rewrites `named.conf.local` in place (it truncates the file and writes it again) on
+  every DNS change. The zone list helper reads named.conf and its includes only when they have
+  held still for the settle window (`ZONE_SETTLE`, at least 1 s) and didn't change while they were
+  read, and keeps the list it wrote last if they never do; the agent reports a zone deleted only
+  when two listings at least 10 s apart both lack it (docs/DECISIONS.md D-48).
+- ISPConfig refuses a `"` in a TXT record, and writes a `\` into the zone file as it was typed,
+  without escaping it. BIND then reads it as an escape (`\` and three digits is a character code,
+  `\` and any other character is that character), and the agent sends what BIND reads, which can
+  differ from what was typed in the panel.
+- No owner file, so zones are sent without an owner; portal edits are answered `unsupported`.
+
+## Virtualmin servers
+
+Measured on Virtualmin (Debian 12, BIND 9.18). Nothing to configure: enrol detects
+`/etc/bind/named.conf`.
+
+- Virtualmin declares its zones in `/etc/bind/named.conf.local` and writes each zone to
+  `/var/lib/bind/<zone>.hosts`.
+- Each edit writes the zone file to a temporary file and renames it into place, twice, about
+  20 ms apart. The agent reads a zone only once its files have held still for `ZONE_SETTLE`
+  seconds (default 3) and didn't change while it read them (D-46), so it never takes the first of
+  the two.
+- Virtualmin doesn't escape a `"` inside a TXT value: the value is split there, and BIND serves it
+  as several strings. The agent sends the record as BIND reads it, so PanelDNS shows the several
+  strings.
+- No owner file, so zones are sent without an owner; portal edits are answered `unsupported`.
+
 ## The zone list helper
 
 The agent runs as the unprivileged `paneldns-agent` user and never reads named.conf or its
@@ -206,6 +249,14 @@ systemctl status paneldns-agent-zones.path paneldns-agent-zones.timer
 journalctl -u paneldns-agent-zones.service -n 20
 sudo paneldns-agent export-zones   # by hand: writes the list and the watch list now
 ```
+
+The helper uses a read of named.conf and its includes only when every file held still for the
+settle window (`ZONE_SETTLE`, at least 1 s) and none changed while it was read (size, times,
+inode; an include that appears or goes away counts). Otherwise it reads again a moment later, and
+after 30 s of a named.conf that keeps changing it keeps the zone list it wrote last and logs a
+warning: a panel that rewrites named.conf in place (ISPConfig) could otherwise be read in the
+moment the file is empty. The agent, for its part, reports a zone deleted only when two listings
+at least 10 s apart both lack it (docs/DECISIONS.md D-48).
 
 A named.conf root can't parse stops the agent's scans with that error, as before, until it is
 fixed. When an include moves to a new directory, the service's log says its watch list is out of

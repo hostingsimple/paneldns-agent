@@ -458,6 +458,10 @@ file that declared zones last time can't be read now; or the scan found no zones
 half of the last inventory, and named/PowerDNS is not confirmed running (spec 7.4). Such a
 cycle sends only a heartbeat with a `scan_failed` error.
 
+A zone missing from one listing is not yet deleted (D-48): it stays in inventories with its last
+hash until a listing at least 10 seconds later still lacks it; only then is it sent in
+`/deletions` and left out of the next inventory.
+
 ## 7. Error bodies
 
 Non-2xx answers should carry `{"error": "<code>", "message": "<text>"}`; for `ip_refused` also
