@@ -63,6 +63,10 @@ func cmdExportZones(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "paneldns-agent export-zones:", err)
 		return 1
 	}
+	if msg := zonesFileHint(cfg, *configPath, *stateDir); msg != "" {
+		fmt.Fprintln(stderr, "paneldns-agent export-zones:", msg)
+		return 1
+	}
 	_, gid, err := lookupAgentIDs()
 	if err != nil {
 		fmt.Fprintln(stderr, "paneldns-agent export-zones:", err)
@@ -224,4 +228,32 @@ func keepZoneList(stateDir string, err error, o exportOptions) int {
 	}
 	fmt.Fprintf(o.out, "export-zones: warning: %v; the zone list written last is kept (the next change to named.conf, or the timer, writes a new one)\n", err)
 	return 0
+}
+
+// zonesFileHint answers export-zones run by hand before enrolment with the
+// shipped template's ZONES_FILE, which names a file this server doesn't
+// have (/etc/named.conf on Debian, where named reads /etc/bind/named.conf):
+// it names the file enrol detects instead of writing a list that says
+// named.conf can't be read. "" when there is nothing to say (enrolled, the
+// file exists, or not BIND).
+func zonesFileHint(cfg config.Config, configPath, stateDir string) string {
+	if cfg.ZoneSource != config.SourceBIND || enrolled(stateDir) {
+		return ""
+	}
+	if _, err := os.Stat(cfg.ZonesFile); err == nil {
+		return ""
+	}
+	msg := fmt.Sprintf("ZONES_FILE=%s (in %s) does not exist, and this server is not enrolled", cfg.ZonesFile, configPath)
+	d, err := detectForCheck()
+	switch {
+	case err != nil:
+		return fmt.Sprintf("%s; enrol's detection found no named.conf either (%v): set ZONES_FILE by hand", msg, err)
+	case d.ZoneSource != config.SourceBIND:
+		return fmt.Sprintf("%s; enrol detects ZONE_SOURCE=%s here, which has no zone list: run paneldns-agent enrol", msg, d.ZoneSource)
+	}
+	set := "ZONES_FILE=" + d.ZonesFile
+	if d.Chroot != "" {
+		set += " and CHROOT=" + d.Chroot
+	}
+	return fmt.Sprintf("%s; named reads %s here (enrol sets it): set %s in %s and run export-zones again, or enrol, which does both", msg, d.ZonesFile, set, configPath)
 }

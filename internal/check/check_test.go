@@ -374,3 +374,62 @@ func TestWriteTextPrintsEachSectionOnce(t *testing.T) {
 		t.Fatalf("a [config] item printed under [zones]:\n%s", text)
 	}
 }
+
+// Before enrolment (a --check run as root hands over what enrol would
+// detect): the panel and the values enrol would write are shown, the zones
+// are those root read from the detected named.conf, the template's owner
+// file and the missing zone list, ACL watcher and enrolment are not
+// failures, and the export-zones hint names the detected named.conf.
+func TestCheckPreEnrol(t *testing.T) {
+	env := baseEnv(t)
+	cfg := config.Defaults()
+	cfg.URL = "https://app.example.com"
+	cfg.ZonesFile, cfg.OwnersFile = "/etc/bind/named.conf", "" // as loadCheckConfig makes it
+	env.Config = &cfg
+	env.Identity, env.IdentErr, env.State = nil, errors.New("not enrolled"), nil
+	env.Owners = nil
+	env.Source = &source.BIND{ConfFile: cfg.ZonesFile, ZoneList: filepath.Join(t.TempDir(), "zonelist", "zones.json")}
+	env.Systemctl = func(args ...string) (string, error) { return "inactive", nil }
+	env.PreEnrol = &PreEnrol{
+		Panel:  "ispconfig",
+		Values: map[string]string{"ZONE_SOURCE": "bind", "ZONES_FILE": "/etc/bind/named.conf", "CHROOT": "", "OWNERS_FILE": ""},
+		Notes:  []string{"no owner file for panel \"ispconfig\"; zones are sent without an owner"},
+		Zones:  12,
+	}
+	r := Run(context.Background(), env)
+	if fails := messages(r, Fail); fails != "" {
+		t.Fatalf("failures before enrolment:\n%s", fails)
+	}
+	var out bytes.Buffer
+	r.WriteText(&out)
+	text := out.String()
+	for _, want := range []string{
+		"[enrol]",
+		"detected panel: ispconfig",
+		`enrol would set ZONE_SOURCE=bind ZONES_FILE=/etc/bind/named.conf CHROOT="" OWNERS_FILE=""`,
+		"/etc/bind/named.conf read as root: 12 primary zones",
+		"set ZONES_FILE=/etc/bind/named.conf in /etc/paneldns-agent.conf and run paneldns-agent export-zones",
+		"no OWNERS_FILE set",
+		"not enrolled yet: as root run paneldns-agent enrol",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("report lacks %q:\n%s", want, text)
+		}
+	}
+	for _, never := range []string{"/etc/userdomains", "/etc/named.conf:", "ACL watcher", "zone list helper"} {
+		if strings.Contains(text, never) {
+			t.Errorf("report has %q before enrolment:\n%s", never, text)
+		}
+	}
+
+	// root couldn't read the detected named.conf: that is a failure.
+	env.PreEnrol.ZonesErr = "reading /etc/bind/named.conf: open: no such file or directory"
+	if fails := messages(Run(context.Background(), env), Fail); !strings.Contains(fails, "reading /etc/bind/named.conf as root") {
+		t.Fatalf("failures:\n%s", fails)
+	}
+	// Detection failed: enrol would stop, and the report says so.
+	env.PreEnrol = &PreEnrol{Panel: "none", DetectErr: "no named.conf and no pdns.conf found"}
+	if fails := messages(Run(context.Background(), env), Fail); !strings.Contains(fails, "enrol would stop here") {
+		t.Fatalf("failures:\n%s", fails)
+	}
+}
