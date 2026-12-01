@@ -20,6 +20,10 @@ package main
 // PANELDNS_LAB_PAUSE (a duration) waits after the additions so they can be
 // looked at from outside; PANELDNS_LAB_PANEL_TXT names one of the panel's
 // own TXT records (its owner, e.g. _dmarc) to change at the end.
+//
+// On a panel the agent doesn't write to (writeback.Unsupported: everything
+// but cPanel and CyberPanel), every edit must get the documented answer,
+// failed with code unsupported, and nothing in the zone changes (D-36).
 
 import (
 	"context"
@@ -75,6 +79,7 @@ func TestLabWriteback(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	a := &agent{cfg: cfg, src: src, stateDir: stateDir, log: log}
 	applier := a.writebackApplier()
+	_, unsupported := applier.(writeback.Unsupported)
 	t.Logf("panel %s: applier %T", panelName(), applier)
 	api := &labWBAPI{}
 	read := zoneReader(src)
@@ -128,6 +133,14 @@ func TestLabWriteback(t *testing.T) {
 			time.Sleep(time.Second)
 		}
 		res := api.acks[len(api.acks)-1]
+		if unsupported {
+			// D-36: a panel this version can't write to answers every edit
+			// unsupported, before the owner check or the zone read.
+			want = protocol.WritebackFailed
+			if res.Code != writeback.CodeUnsupported {
+				t.Errorf("%s: code %q, want %q", what, res.Code, writeback.CodeUnsupported)
+			}
+		}
 		t.Logf("%s: %s %s %s after %s; %s %s now %q", what, res.Status, res.Code, res.Message,
 			time.Since(start).Round(100*time.Millisecond), ref.Name, ref.Type, set(ref.Name, ref.Type))
 		if res.Status != want {
