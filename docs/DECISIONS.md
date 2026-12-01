@@ -1991,8 +1991,8 @@ pushed from the cache.
   `ZONES_FILE=/etc/named.conf` on Debian, whose named reads `/etc/bind/named.conf`; the ACL
   watcher, the zone list helper, the unit drop-ins and the enrolment itself are not checked
   before enrol sets them up. `export-zones` run by hand before enrolment with a `ZONES_FILE` that
-  doesn't exist names the named.conf enrol detects instead of writing a list that says it can't
-  be read.
+  doesn't exist also names the named.conf enrol detects (the list it writes still says
+  named.conf can't be read; the helper's unit, `--no-units`, doesn't run the detection).
 - The lab harness (`internal/engine/panel_lab_test.go`, build tag `lab`) reads zones as the agent
   does, from the root helper's zone list (`PANELDNS_LAB_STATE_DIR`), not by parsing named.conf as
   the agent user, which worked only where named.conf is 0644. `TestLabWriteback` expects the

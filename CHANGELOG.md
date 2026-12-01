@@ -34,8 +34,8 @@ From the ISPConfig and Virtualmin lab retest of 0.1.14 (ISPConfig 3.3 and Virtua
   list helper and the enrolment itself are not checked before enrol sets them up, and the hint for
   writing the zone list names the detected named.conf.
 - `export-zones` run by hand before enrolment, with a `ZONES_FILE` that doesn't exist (the
-  template's `/etc/named.conf` on Debian), names the named.conf enrol detects instead of writing a
-  zone list that says it can't be read.
+  template's `/etc/named.conf` on Debian), also names the named.conf enrol detects (the zone list
+  it writes still says named.conf can't be read, and the helper's unit doesn't run the detection).
 - The lab harness (`-tags lab`) reads zones from the root helper's zone list, as the agent does,
   rather than parsing named.conf as the agent user (which worked only where named.conf is 0644),
   and its write-back test expects the documented answer on panels the agent doesn't write to

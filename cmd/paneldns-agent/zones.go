@@ -63,9 +63,12 @@ func cmdExportZones(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "paneldns-agent export-zones:", err)
 		return 1
 	}
-	if msg := zonesFileHint(cfg, *configPath, *stateDir); msg != "" {
-		fmt.Fprintln(stderr, "paneldns-agent export-zones:", msg)
-		return 1
+	if !*noUnits {
+		// By hand (not the helper's unit): name the file enrol detects.
+		// The list is written as always, saying named.conf can't be read.
+		if msg := zonesFileHint(cfg, *configPath, *stateDir); msg != "" {
+			fmt.Fprintln(stderr, "paneldns-agent export-zones: note:", msg)
+		}
 	}
 	_, gid, err := lookupAgentIDs()
 	if err != nil {
@@ -233,9 +236,8 @@ func keepZoneList(stateDir string, err error, o exportOptions) int {
 // zonesFileHint answers export-zones run by hand before enrolment with the
 // shipped template's ZONES_FILE, which names a file this server doesn't
 // have (/etc/named.conf on Debian, where named reads /etc/bind/named.conf):
-// it names the file enrol detects instead of writing a list that says
-// named.conf can't be read. "" when there is nothing to say (enrolled, the
-// file exists, or not BIND).
+// it names the file enrol detects. "" when there is nothing to say
+// (enrolled, the file exists, or not BIND).
 func zonesFileHint(cfg config.Config, configPath, stateDir string) string {
 	if cfg.ZoneSource != config.SourceBIND || enrolled(stateDir) {
 		return ""

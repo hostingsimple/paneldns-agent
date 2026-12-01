@@ -166,10 +166,13 @@ func TestCheckBeforeEnrolUsesDetection(t *testing.T) {
 }
 
 // export-zones run by hand before enrolment with the template's ZONES_FILE,
-// which this server doesn't have, names the named.conf enrol detects
-// instead of writing a list that can't be read.
+// which this server doesn't have, names the named.conf enrol detects (and
+// writes the list saying named.conf can't be read, as always); the helper's
+// unit (--no-units) doesn't run the detection.
 func TestExportZonesBeforeEnrolNamesDetectedFile(t *testing.T) {
 	rootSeams(t, "ispconfig")
+	rootDirs(t, false)
+	withUnits(t)
 	oldDetect := detectForCheck
 	t.Cleanup(func() { detectForCheck = oldDetect })
 	detectForCheck = func() (enrol.Detected, error) {
@@ -183,5 +186,11 @@ func TestExportZonesBeforeEnrolNamesDetectedFile(t *testing.T) {
 	code := realMain([]string{"export-zones", "--config", conf, "--state-dir", t.TempDir()}, &out, &out)
 	if code != 1 || !strings.Contains(out.String(), "named reads /etc/bind/named.conf here") || !strings.Contains(out.String(), "set ZONES_FILE=/etc/bind/named.conf in "+conf) {
 		t.Fatalf("code %d: %s", code, out.String())
+	}
+	detected := false
+	detectForCheck = func() (enrol.Detected, error) { detected = true; return enrol.Detected{}, errors.New("not here") }
+	out.Reset()
+	if code := realMain([]string{"export-zones", "--no-units", "--config", conf, "--state-dir", t.TempDir()}, &out, &out); code != 1 || detected {
+		t.Fatalf("the unit's run: code %d, detection ran %v: %s", code, detected, out.String())
 	}
 }
