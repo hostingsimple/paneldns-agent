@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hostingsimple/paneldns-agent/internal/config"
 	"github.com/hostingsimple/paneldns-agent/internal/enrol"
@@ -78,9 +79,9 @@ func TestExportZones(t *testing.T) {
 	rootSeams(t, host.PanelNone)
 	rootDirs(t, false)
 	withUnits(t)
-	buildZoneList = func(cfg config.Config) *zonelist.List {
+	buildZoneList = func(cfg config.Config) (*zonelist.List, error) {
 		// What enrol.ZoneList does, without enrol.Root.
-		return zonelist.Build(&namedconf.Loader{ReadFile: os.ReadFile, Glob: filepath.Glob, Chroot: cfg.Chroot}, cfg.ZonesFile, cfg.Chroot, cfg.View)
+		return zonelist.Build(&namedconf.Loader{ReadFile: os.ReadFile, Glob: filepath.Glob, Chroot: cfg.Chroot}, cfg.ZonesFile, cfg.Chroot, cfg.View), nil
 	}
 	root, conf := pleskTree(t)
 	state := t.TempDir()
@@ -160,8 +161,8 @@ func TestExportZonesNoUnits(t *testing.T) {
 	rootSeams(t, host.PanelNone)
 	rootDirs(t, false)
 	calls := withUnits(t)
-	buildZoneList = func(cfg config.Config) *zonelist.List {
-		return zonelist.Build(&namedconf.Loader{ReadFile: os.ReadFile, Glob: filepath.Glob, Chroot: cfg.Chroot}, cfg.ZonesFile, cfg.Chroot, cfg.View)
+	buildZoneList = func(cfg config.Config) (*zonelist.List, error) {
+		return zonelist.Build(&namedconf.Loader{ReadFile: os.ReadFile, Glob: filepath.Glob, Chroot: cfg.Chroot}, cfg.ZonesFile, cfg.Chroot, cfg.View), nil
 	}
 	_, conf := pleskTree(t)
 	state := t.TempDir()
@@ -183,8 +184,8 @@ func TestExportZonesRefusesForeignDir(t *testing.T) {
 	rootSeams(t, host.PanelNone)
 	rootDirs(t, true)
 	withUnits(t)
-	buildZoneList = func(cfg config.Config) *zonelist.List {
-		return zonelist.Build(&namedconf.Loader{ReadFile: os.ReadFile, Chroot: cfg.Chroot}, cfg.ZonesFile, cfg.Chroot, cfg.View)
+	buildZoneList = func(cfg config.Config) (*zonelist.List, error) {
+		return zonelist.Build(&namedconf.Loader{ReadFile: os.ReadFile, Chroot: cfg.Chroot}, cfg.ZonesFile, cfg.Chroot, cfg.View), nil
 	}
 	_, conf := pleskTree(t)
 	state := t.TempDir()
@@ -290,8 +291,8 @@ func TestUpdateUnitsZoneDropIns(t *testing.T) {
 		t.Skip("named.conf paths are Unix paths")
 	}
 	withUnits(t)
-	buildZoneList = func(cfg config.Config) *zonelist.List {
-		return zonelist.Build(&namedconf.Loader{ReadFile: os.ReadFile, Chroot: cfg.Chroot}, cfg.ZonesFile, cfg.Chroot, cfg.View)
+	buildZoneList = func(cfg config.Config) (*zonelist.List, error) {
+		return zonelist.Build(&namedconf.Loader{ReadFile: os.ReadFile, Chroot: cfg.Chroot}, cfg.ZonesFile, cfg.Chroot, cfg.View), nil
 	}
 	root, conf := pleskTree(t)
 	cfg, err := config.Load(conf)
@@ -309,5 +310,77 @@ func TestUpdateUnitsZoneDropIns(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(agentKeyConfDropIn); !strings.Contains(string(b), "InaccessiblePaths=-"+chroot+"/etc/named.conf\n") {
 		t.Errorf("key drop-in %q", b)
+	}
+}
+
+// D-48: a read of named.conf during which it changed (ISPConfig truncates
+// named.conf.local and writes it again) is made again after the wait it
+// asks for; one that never holds still keeps the list written last, and
+// with no list yet nothing is written.
+func TestExportZonesWaitsForNamedConf(t *testing.T) {
+	rootSeams(t, host.PanelNone)
+	rootDirs(t, false)
+	withUnits(t)
+	_, conf := pleskTree(t)
+	cfg, err := config.Load(conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := zonelist.Build(&namedconf.Loader{ReadFile: os.ReadFile, Glob: filepath.Glob, Chroot: cfg.Chroot}, cfg.ZonesFile, cfg.Chroot, cfg.View)
+	empty := &zonelist.List{Format: zonelist.Format, ZonesFile: cfg.ZonesFile, Chroot: cfg.Chroot, Directory: "/var", Zones: nil}
+	unsettled := &zonelist.Unsettled{Path: "/etc/bind/named.conf.local", Wait: time.Second, During: true}
+	calls := 0
+	unsettledFor := 0
+	buildZoneList = func(config.Config) (*zonelist.List, error) {
+		calls++
+		if calls <= unsettledFor {
+			return empty, unsettled // the truncated moment: no zones
+		}
+		return good, nil
+	}
+	var slept time.Duration
+	state := t.TempDir()
+	var out bytes.Buffer
+	run := func(n int) int {
+		calls, unsettledFor, slept = 0, n, 0
+		out.Reset()
+		return runExportZones(cfg, state, -1, exportOptions{maxPasses: 1, noUnits: true, out: &out, sleep: func(d time.Duration) { slept += d }})
+	}
+	read := func() *zonelist.List {
+		b, err := os.ReadFile(zonelist.Path(state))
+		if err != nil {
+			t.Fatal(err)
+		}
+		l, err := zonelist.Parse(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+
+	// Never still, no list yet: nothing written, an error.
+	if code := run(1000); code != 1 || !strings.Contains(out.String(), "no zone list written yet") {
+		t.Fatalf("code %d: %s", code, out.String())
+	}
+	if _, err := os.Lstat(zonelist.Path(state)); err == nil {
+		t.Fatal("a list made from a changing named.conf was written")
+	}
+	if slept != defaultUnsettledWait {
+		t.Fatalf("waited %s, want %s", slept, defaultUnsettledWait)
+	}
+	// Still after two retries: the full list, after the waits asked for.
+	if code := run(2); code != 0 || calls != 3 || slept != 2*time.Second {
+		t.Fatalf("code %d, calls %d, slept %s: %s", code, calls, slept, out.String())
+	}
+	if l := read(); len(l.Zones) != len(good.Zones) || len(l.Zones) == 0 {
+		t.Fatalf("list %+v", l)
+	}
+	// Never still with a list written: it is kept as it was.
+	before, _ := os.ReadFile(zonelist.Path(state))
+	if code := run(1000); code != 0 || !strings.Contains(out.String(), "written last is kept") {
+		t.Fatalf("code %d: %s", code, out.String())
+	}
+	if after, _ := os.ReadFile(zonelist.Path(state)); !bytes.Equal(before, after) {
+		t.Fatalf("the list was replaced:\n%s", after)
 	}
 }

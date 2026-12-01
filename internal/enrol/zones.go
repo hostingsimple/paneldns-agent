@@ -3,9 +3,12 @@ package enrol
 import (
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/hostingsimple/paneldns-agent/internal/config"
 	"github.com/hostingsimple/paneldns-agent/internal/namedconf"
@@ -27,11 +30,28 @@ const (
 
 // ZoneList reads named.conf as root (regular files only, without blocking,
 // size-capped, as the ACL plan reads it) and makes the zone list for the
-// agent. A read or parse error gives a list with Error set.
-func ZoneList(cfg config.Config) *zonelist.List {
+// agent. A read or parse error gives a list with Error set. A
+// zonelist.ErrUnsettled error means named.conf or an include was being
+// written (D-48): the list must not be written, whatever it says.
+func ZoneList(cfg config.Config) (*zonelist.List, error) {
 	l := &namedconf.Loader{ReadFile: readRooted, Glob: globRooted, Chroot: cfg.Chroot}
-	return zonelist.Build(l, cfg.ZonesFile, cfg.Chroot, cfg.View)
+	s := zonelist.Settle{Window: NamedConfSettle(cfg), Stat: statRooted, Now: time.Now}
+	return zonelist.BuildSettled(l, s, cfg.ZonesFile, cfg.Chroot, cfg.View)
 }
+
+// MinNamedConfSettle is the shortest settle window named's config files
+// get (D-48): ZONE_SETTLE=0 turns the window off for zone files, but a
+// named.conf read the moment a panel truncated it would drop every zone
+// it declares.
+const MinNamedConfSettle = time.Second
+
+// NamedConfSettle is the settle window for named.conf and its includes:
+// ZONE_SETTLE, at least MinNamedConfSettle.
+func NamedConfSettle(cfg config.Config) time.Duration {
+	return max(time.Duration(cfg.ZoneSettle)*time.Second, MinNamedConfSettle)
+}
+
+func statRooted(p string) (fs.FileInfo, error) { return os.Stat(rooted(p)) }
 
 // ZoneWatch is what the zone list helper's drop-ins say.
 type ZoneWatch struct {

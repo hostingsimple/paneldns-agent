@@ -1,15 +1,15 @@
 //go:build linux
 
-package source
+package filestamp
 
 import (
 	"io/fs"
 	"syscall"
 )
 
-// sysStamp returns a file's ctime (nanoseconds), device and inode, which
+// Sys returns a file's ctime (nanoseconds), device and inode, which
 // fs.FileInfo leaves in Sys(). ok is false when the platform has none.
-func sysStamp(fi fs.FileInfo) (ctime int64, dev, ino uint64, ok bool) {
+func Sys(fi fs.FileInfo) (ctime int64, dev, ino uint64, ok bool) {
 	st, isStat := fi.Sys().(*syscall.Stat_t)
 	if !isStat {
 		return 0, 0, 0, false

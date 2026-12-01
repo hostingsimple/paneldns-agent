@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/hostingsimple/paneldns-agent/internal/filestamp"
 )
 
 // ErrUnsettled means a zone's files were written within the settle window,
@@ -47,7 +49,7 @@ func (b *BIND) stampOf(p string) fileStamp {
 		return s
 	}
 	s.exists, s.size, s.mtime = true, fi.Size(), fi.ModTime().UnixNano()
-	s.ctime, s.dev, s.ino, _ = sysStamp(fi)
+	s.ctime, s.dev, s.ino, _ = filestamp.Sys(fi)
 	return s
 }
 
