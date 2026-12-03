@@ -175,6 +175,9 @@ type Env struct {
 	// count).
 	Requested bool
 	Now       func() time.Time
+	// Sleep waits before unsettled zones are read again (D-49); nil is
+	// time.Sleep.
+	Sleep func(time.Duration)
 	// PreEnrol is set before enrolment, by a --check run as root: what
 	// enrol would detect and write. The config's zone source and owner
 	// file are then the detected ones, not the shipped template's.
@@ -417,19 +420,60 @@ func checkBackend(ctx context.Context, r *Result, env Env, cfg config.Config) *s
 		}
 	}
 	n := min(env.Sample, len(synced))
+	// A zone written within the settle window (D-46) is not an error: the
+	// service reads it on a later scan. enrol's fix-acls changes every zone
+	// file's ctime a second before its own self-check, so the check waits
+	// the window out once and reads those zones again (D-49); only a zone
+	// still being written after that is reported, as a warning.
+	var unsettled []source.ZoneRef
 	for _, z := range synced[:n] {
-		c, sr, err := engine.Prepare(ctx, env.Source, z)
-		if err != nil {
-			r.add("zones", Fail, "%s: %v", z.Name, err)
-			continue
+		if err := sampleZone(ctx, r, env, z); errors.Is(err, source.ErrUnsettled) {
+			unsettled = append(unsettled, z)
 		}
-		note := ""
-		if sr.SignedAtSource {
-			note = ", signed at the source (DNSSEC records stripped)"
+	}
+	if len(unsettled) > 0 {
+		sleep := env.Sleep
+		if sleep == nil {
+			sleep = time.Sleep
 		}
-		r.add("zones", OK, "%s: %d records, serial %d, %s%s", z.Name, len(c.Lines), c.Serial, c.Hash, note)
+		sleep(settleWait(env.Source))
+		for _, z := range unsettled {
+			if err := sampleZone(ctx, r, env, z); errors.Is(err, source.ErrUnsettled) {
+				r.add("zones", Warn, "%s: %v", z.Name, err)
+			}
+		}
 	}
 	return listing
+}
+
+// sampleZone reads and parses one zone as the service would, adding an OK or
+// Fail line. An unsettled zone (source.ErrUnsettled) adds nothing and is
+// returned for the caller to try again.
+func sampleZone(ctx context.Context, r *Result, env Env, z source.ZoneRef) error {
+	c, sr, err := engine.Prepare(ctx, env.Source, z)
+	if errors.Is(err, source.ErrUnsettled) {
+		return err
+	}
+	if err != nil {
+		r.add("zones", Fail, "%s: %v", z.Name, err)
+		return err
+	}
+	note := ""
+	if sr.SignedAtSource {
+		note = ", signed at the source (DNSSEC records stripped)"
+	}
+	r.add("zones", OK, "%s: %d records, serial %d, %s%s", z.Name, len(c.Lines), c.Serial, c.Hash, note)
+	return nil
+}
+
+// settleWait is how long the check waits before reading unsettled zones
+// again: the source's settle window and half a second, at most ten seconds.
+func settleWait(src source.Source) time.Duration {
+	w := source.DefaultSettle
+	if b, ok := src.(*source.BIND); ok && b.Settle > 0 {
+		w = b.Settle
+	}
+	return min(w+500*time.Millisecond, 10*time.Second)
 }
 
 // ACLPathUnit is the root ACL watcher (docs/DECISIONS.md D-30).

@@ -280,3 +280,29 @@ func TestNamedChroot(t *testing.T) {
 		}
 	}
 }
+
+// D-49: root records in the zone list whether PowerDNS's bind backend reads
+// the named.conf the list was made from.
+func TestPowerDNSBindReads(t *testing.T) {
+	tests := []struct {
+		name  string
+		files map[string]string
+		want  bool
+	}{
+		{"cpanel", map[string]string{"/etc/pdns/pdns.conf": "launch=bind\nbind-config=/etc/named.conf\n"}, true},
+		{"named instance", map[string]string{"/etc/pdns/pdns.conf": "launch=gmysql,bind:main\nbind-config=/etc/named.conf\n"}, true},
+		{"launch+=", map[string]string{"/etc/powerdns/pdns.conf": "launch=gmysql\nlaunch+=bind\nbind-config=/etc//named.conf\n"}, true},
+		{"other named.conf", map[string]string{"/etc/pdns/pdns.conf": "launch=bind\nbind-config=/etc/pdns/named.conf\n"}, false},
+		{"bind-config but no bind backend", map[string]string{"/etc/pdns/pdns.conf": "launch=gmysql\nbind-config=/etc/named.conf\n"}, false},
+		{"commented out", map[string]string{"/etc/pdns/pdns.conf": "# launch=bind\nbind-config=/etc/named.conf\n"}, false},
+		{"no pdns.conf", map[string]string{}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			withRoot(t, tt.files)
+			if got := PowerDNSBindReads("/etc/named.conf"); got != tt.want {
+				t.Fatalf("PowerDNSBindReads = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

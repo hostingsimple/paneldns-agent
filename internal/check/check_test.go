@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -432,4 +433,60 @@ func TestCheckPreEnrol(t *testing.T) {
 	if fails := messages(Run(context.Background(), env), Fail); !strings.Contains(fails, "enrol would stop here") {
 		t.Fatalf("failures:\n%s", fails)
 	}
+}
+
+// unsettledSrc reports a zone as being written (source.ErrUnsettled) for its
+// first `busy` reads, as a zone whose file enrol's fix-acls just touched.
+type unsettledSrc struct {
+	fakeSrc
+	busy  map[string]int
+	reads map[string]int
+}
+
+func (u *unsettledSrc) Read(ctx context.Context, z source.ZoneRef) ([]zonefile.RR, error) {
+	u.reads[z.Name]++
+	if u.reads[z.Name] <= u.busy[z.Name] {
+		return nil, fmt.Errorf("%w: /var/named/%s.db was changed less than 3s ago; it is read on a later scan", source.ErrUnsettled, z.Name)
+	}
+	return u.fakeSrc.Read(ctx, z)
+}
+
+// D-49: enrol's self-check ran a second after fix-acls changed every zone
+// file's ctime, and reported each sampled zone as a failure.
+func TestCheckWaitsOutTheSettleWindow(t *testing.T) {
+	env := baseEnv(t)
+	src := &unsettledSrc{
+		fakeSrc: fakeSrc{zones: map[string]string{"example.com": zone, "example.net": zone}},
+		busy:    map[string]int{"example.com": 1, "example.net": 99},
+		reads:   map[string]int{},
+	}
+	env.Source = src
+	var slept []time.Duration
+	env.Sleep = func(d time.Duration) { slept = append(slept, d) }
+	r := Run(context.Background(), env)
+
+	if len(slept) != 1 || slept[0] != source.DefaultSettle+500*time.Millisecond {
+		t.Fatalf("waited %v, want once for the settle window", slept)
+	}
+	if src.reads["example.com"] != 2 || src.reads["example.net"] != 2 {
+		t.Fatalf("reads %v, want each unsettled zone read twice", src.reads)
+	}
+	ok, warn, fail := messages(r, OK), messages(r, Warn), messages(r, Fail)
+	if !strings.Contains(ok, "example.com: ") {
+		t.Fatalf("the zone that settled is not OK:\n%s", ok)
+	}
+	if !strings.Contains(warn, "example.net: the zone's files are being written") {
+		t.Fatalf("the zone still being written is not a warning:\n%s", warn)
+	}
+	failed := "\n" + fail
+	if strings.Contains(failed, "\nexample.com:") || strings.Contains(failed, "\nexample.net:") {
+		t.Fatalf("an unsettled zone failed the check:\n%s", fail)
+	}
+}
+
+// A settled source never waits.
+func TestCheckNoWaitWhenSettled(t *testing.T) {
+	env := baseEnv(t)
+	env.Sleep = func(d time.Duration) { t.Fatalf("waited %v with nothing unsettled", d) }
+	Run(context.Background(), env)
 }

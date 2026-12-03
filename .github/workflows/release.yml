@@ -6,7 +6,7 @@ name: release
 #   attest            no secrets: build provenance for the tarballs and .debs
 #   sign-and-publish  environment release-signing (owner approval, v* tags only):
 #                     signs the .rpms (RSA key), SHA256SUMS and the APT metadata
-#                     (Ed25519 key) and the YUM metadata (both keys, D-40), commits
+#                     (Ed25519 key) and the YUM metadata (RSA key only, D-49), commits
 #                     them to hostingsimple/paneldns-packages with the deploy key,
 #                     creates the GitHub release
 #   attest-signed     no secrets: provenance for the signed .rpms and SHA256SUMS
@@ -35,9 +35,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Ed25519 (packaging/gpg.key): .deb, APT metadata, SHA256SUMS, YUM metadata.
+  # Ed25519 (packaging/gpg.key): .deb, APT metadata, SHA256SUMS.
   SIGNING_FINGERPRINT: AAE3B3B1258CAAB0ED1AE1C3697D46A632CB9283
-  # RSA (packaging/gpg-rsa.key): .rpm and YUM metadata; EL8's rpm 4.14 can't read Ed25519
+  # RSA (packaging/gpg-rsa.key): .rpm and YUM metadata (alone: EL10 takes one signature, D-49); EL8's rpm 4.14 can't read Ed25519
   # (D-38, D-40). RSA 4096, sign+certify primary, no subkey, expires 2029-11-28.
   # check-keys.sh refuses to sign unless packaging/gpg-rsa.key is a real key with this
   # fingerprint (so a placeholder there stops the release).

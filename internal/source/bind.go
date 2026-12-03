@@ -635,6 +635,16 @@ func (b *BIND) Running(ctx context.Context) (Running, string) {
 			return RunningYes, "systemd unit " + u + " is active"
 		}
 	}
+	// D-49: on cPanel PowerDNS serves these files with its bind backend and
+	// named is stopped. Only root can read pdns.conf; the zone list says.
+	if conf != nil && conf.PowerDNSBind {
+		for _, u := range []string{"pdns.service", "pdns-server.service"} {
+			if active, err := query(ctx, u); err == nil && active {
+				return RunningYes, "PowerDNS: systemd unit " + u + " is active, and its bind backend reads this named.conf"
+			}
+		}
+		return RunningUnknown, "no active named unit, and PowerDNS (whose bind backend reads this named.conf) is not active either"
+	}
 	return RunningUnknown, "no readable named pid file and no active named unit"
 }
 

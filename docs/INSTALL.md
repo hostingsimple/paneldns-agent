@@ -4,12 +4,12 @@ The agent is published as signed `.deb` and `.rpm` packages at `https://packages
 (spec 7.1, 7.12). `apt` and `dnf` check every package and the repository metadata against the
 signing keys, and refuse anything unsigned, tampered with or stale.
 
-Two signing keys (docs/DECISIONS.md D-40):
+Two signing keys (docs/DECISIONS.md D-40, D-49):
 
 | Key | Signs | Fingerprint |
 |---|---|---|
-| `gpg.key` (Ed25519) | `.deb` packages, the APT metadata, `SHA256SUMS`, and the YUM metadata | `AAE3 B3B1 258C AAB0 ED1A  E1C3 697D 46A6 32CB 9283` |
-| `gpg-rsa.key` (RSA 4096) | `.rpm` packages and the YUM metadata, from 0.1.9 | `727B 68E4 EF86 2694 0BD8  FEE1 802A 6630 0367 7AAB` |
+| `gpg.key` (Ed25519) | `.deb` packages, the APT metadata and `SHA256SUMS` | `AAE3 B3B1 258C AAB0 ED1A  E1C3 697D 46A6 32CB 9283` |
+| `gpg-rsa.key` (RSA 4096) | `.rpm` packages (from 0.1.9) and the YUM metadata (alone since D-49) | `727B 68E4 EF86 2694 0BD8  FEE1 802A 6630 0367 7AAB` |
 
 The `.rpm` packages are signed with an RSA key because RHEL 8's rpm can't read Ed25519 keys or
 signatures. Check a key before trusting it:
@@ -34,10 +34,12 @@ agent automatically, add to `/etc/apt/apt.conf.d/51paneldns`:
 Unattended-Upgrade::Origins-Pattern { "origin=PanelDNS,label=PanelDNS"; };
 ```
 
-## RHEL, Rocky Linux, AlmaLinux 8 and 9 (dnf)
+## RHEL, Rocky Linux, AlmaLinux 8, 9 and 10 (dnf)
 
 From 0.1.9 (the first release whose `.rpm` packages are signed with the RSA key, D-40), the
-same commands work on EL8 and EL9. The key is kept in a local file, checked, and the `.repo`
+same commands work on EL8 and EL9, and on EL10 once the YUM metadata carries the RSA signature
+alone (D-49: EL10 refuses metadata signed by two keys, as it was before). The key is kept in a
+local file, checked, and the `.repo`
 names that file (D-42):
 
 ```sh
@@ -77,10 +79,9 @@ Versions before 0.1.9 are signed with the Ed25519 key only: EL9 installs one wit
 EL8 can't install them from the repository. Don't work around this with `gpgcheck=0`.
 
 **A server that added the repository before D-40** (EL9; its `/etc/yum.repos.d/paneldns.repo`
-names `gpg.key`) keeps verifying the metadata, which still carries an Ed25519 signature, but dnf
-refuses the first RSA-signed update ("The GPG keys listed for the "PanelDNS agent" repository
-are already installed but they are not correct for this package"). Run the first four commands
-above once on each such server.
+names `gpg.key`) can no longer verify the metadata: since D-49 it carries only the RSA signature,
+and dnf stops with a signature error on the next refresh. Run the first four commands above once
+on each such server: they put the RSA key in place and replace the `.repo`.
 
 Versions published before D-40 stay signed with the Ed25519 key, so `dnf downgrade` to one of
 them needs `gpg.key` imported as well on EL9, and isn't possible on EL8.

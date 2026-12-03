@@ -1997,3 +1997,63 @@ pushed from the cache.
   does, from the root helper's zone list (`PANELDNS_LAB_STATE_DIR`), not by parsing named.conf as
   the agent user, which worked only where named.conf is 0644. `TestLabWriteback` expects the
   documented answer on panels the agent doesn't write to (failed, `unsupported`; D-36).
+
+## D-49 One signature on the YUM metadata; the self-check after enrol; PowerDNS on cPanel (D-40, D-45, D-46)
+
+**Found** on a full cPanel & WHM server (cPanel 138.0.28, AlmaLinux 10.3, systemd 257), 2026-12-03,
+with agent 1.0.0.
+
+**1. EL10 refuses the two-signature `repomd.xml.asc`.** `dnf install paneldns-agent` stopped at the
+metadata: "repomd.xml GPG signature verification error: Error during parsing OpenPGP packets:
+Parsing an OpenPGP packet: Expected a bare OpenPGP signature, but it's followed by a Signature
+Packet". EL10's librepo verifies through rpm's OpenPGP code (Sequoia), which takes exactly one
+signature packet; EL8 and EL9 (librepo with GPGME) walk all of them (D-40). The keys and the rpm's
+own RSA signature were fine (`rpm -K`: digests signatures OK).
+
+**Decision.** `repomd.xml` is signed with the RSA key only. It is the key `paneldns.repo`'s
+`gpgkey=` names since D-40, and EL8, EL9 and EL10 all verify it. `publish.sh` refuses metadata
+holding more than one signature packet, and checks that the one is a good RSA signature. The APT
+metadata, `.deb` and `SHA256SUMS` stay on the Ed25519 key.
+
+**Cost.** D-40 kept the Ed25519 packet only for servers whose `.repo` was written before D-40
+(`gpgkey=` naming `gpg.key`): their metadata check now fails until they fetch the current `.repo`
+and the RSA key once, the commands INSTALL.md already gave them for the RSA-signed packages. Before
+launch these are lab servers only. Two files (a second `repomd.xml.asc` name) aren't possible:
+librepo reads only `repomd.xml.asc`.
+
+**Tests.** The signed-repo CI job builds a `dual-signed/` tree (D-40's format) and shows EL8 and
+EL9 accepting it and EL10 refusing it; installs with `repo_gpgcheck=1` on AlmaLinux and Rocky
+Linux 8, 9 and 10; and shows a pre-D-40 `.repo` refused, then working after the INSTALL.md
+migration. The packages job installs, upgrades, removes and runs the services on EL10.
+
+**2. enrol's self-check failed on a fresh install.** Every visible line was OK, but the result was
+FAILED; a `--check` six seconds later passed. enrol runs `fix-acls` on the zone files about a second
+before its self-check, which changes their ctime, and the check's sample read refused each zone as
+"changed less than 3s ago; it is read on a later scan" (D-46), reporting it as a failure. That is
+not a failure: the service reads such a zone on its next scan.
+
+**Decision.** The check waits once for the settle window plus half a second (at most 10 s) and
+reads the unsettled zones again; a zone still being written after that is a warning. Other read
+errors stay failures.
+
+**3. `--check` warned "DNS server unknown" on cPanel.** cPanel's default nameserver is PowerDNS with
+`launch=bind` and `bind-config=/etc/named.conf`; named is stopped. Running looked only for named.
+The agent can't read pdns.conf (0600, named's), so the root zone-list helper, which can, records
+`powerdns_bind: true` in the zone list when pdns.conf's `launch` names `bind` (or `bind:<name>`,
+also through `launch+=`) and `bind-config` is the named.conf the list was made from (not in a
+chroot). With that flag, an active `pdns.service` (or Debian's `pdns-server.service`) is the
+running DNS server; named still wins when it runs. An active pdns without the flag proves nothing
+about these files and isn't counted.
+
+**Compatibility.** The zone list is parsed strictly (unknown fields refused), so 1.0.0 refuses a
+list carrying `powerdns_bind` ("unknown field"), checked on the lab box. The field is written only
+when true. On an upgrade the package's postinstall writes the list with the new binary and
+restarts the agent seconds later: an agent still running the old code that scans in between fails
+that one listing, which deletes nothing (a failed listing is no listing, D-48). On a downgrade the
+older package's postinstall rewrites the list without the field.
+
+**Verified on the lab box** (test build, 2026-12-03, read-only apart from the zone list its timer
+rewrites anyway): `export-zones` wrote `powerdns_bind: true`; `--check` right after every zone
+file's mode was set to itself (a ctime change, as fix-acls makes) read every zone OK and named
+"PowerDNS: systemd unit pdns.service is active, and its bind backend reads this named.conf"; the
+list was then rewritten by the installed 1.0.0 and the test binary removed.

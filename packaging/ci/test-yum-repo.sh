@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs inside a clean EL8 or EL9 container (CI signed-repo job, D-40), against the trees
+# Runs inside a clean EL8, EL9 or EL10 container (CI signed-repo job, D-40, D-49), against the trees
 # yum-variants.sh built from throw-away keys, served over HTTP on the host.
 #
 #   test-yum-repo.sh BASE_URL      e.g. http://127.0.0.1:8080
@@ -17,7 +17,9 @@
 #     rpm, are refused and leave nothing installed;
 # and records the evidence behind the key choices:
 #   - rpm --import of the Ed25519 key, and a gpgkey= line that also names it;
-#   - a .repo written before D-40 (gpgkey= the Ed25519 key only);
+#   - a .repo written before D-40 (gpgkey= the Ed25519 key only), refused since D-49, and the
+#     migration INSTALL.md gives for it;
+#   - D-40's two-signature repomd.xml.asc: EL8 and EL9 accept it, EL10 refuses it (D-49);
 #   - a .repo whose gpgkey= is a URL, against a host serving its own key (before D-42).
 set -eu
 
@@ -145,8 +147,8 @@ for t in \
 	"tampered-repomd|signature|gpg" \
 	"attacker-repomd|signature|gpg" \
 	"unsigned-rpm|not signed|signature|gpg" \
-	"attacker-rpm|not correct for this package|public key|nokey|gpg check failed" \
-	"tampered-rpm|gpg check failed|bad|digest|signature" \
+	"attacker-rpm|not correct for this package|public key|nokey|gpg check failed|openpgp check" \
+	"tampered-rpm|gpg check failed|bad|digest|signature|openpgp" \
 	"attacker-host|signature|gpg|key"; do
 	tree="${t%%|*}"
 	say "$tree is refused"
@@ -196,16 +198,36 @@ else
 	echo "EL8: dnf stops at the Ed25519 key's failed import although the RSA key imported"
 fi
 
-say "evidence: a .repo from before D-40 (gpgkey= gpg.key only) against the dual-signed metadata"
+say "evidence: D-40's two-signature repomd.xml.asc (RSA and Ed25519 packets)"
+reset
+install_key good
+rpm --import "$keyfile"
+write_repo dual-signed
+if dnf makecache -y --repo paneldns > /tmp/dnf.txt 2>&1; then
+	[ "$el" -lt 10 ] || { cat /tmp/dnf.txt; fail "EL$el accepted a repomd.xml.asc with two signature packets"; }
+	echo "EL$el: repo_gpgcheck accepts the two-signature metadata"
+else
+	grep -Ei 'signature|openpgp|gpg' /tmp/dnf.txt | head -n 3
+	[ "$el" -ge 10 ] || { cat /tmp/dnf.txt; fail "EL$el refused the two-signature metadata"; }
+	echo "EL$el: repo_gpgcheck refuses two signature packets, so the metadata carries one (D-49)"
+fi
+
+say "a .repo from before D-40 (gpgkey= gpg.key only): refused, then the INSTALL.md migration"
 reset
 write_repo good "gpgkey=$base/good/gpg.key"
-dnf makecache -y --repo paneldns > /tmp/dnf.txt 2>&1 || { cat /tmp/dnf.txt; fail "repo_gpgcheck with only the Ed25519 key in librepo's keyring"; }
-echo "EL$el: repo_gpgcheck passes with only the Ed25519 key (its signature on repomd.xml)"
-refused "old .repo, RSA key not imported" "key"
-rpm --import "$base/good/gpg-rsa.key"
-dnf install -y -q paneldns-agent > /tmp/dnf.txt 2>&1 || { cat /tmp/dnf.txt; fail "old .repo after rpm --import gpg-rsa.key"; }
+if dnf makecache -y --repo paneldns > /tmp/dnf.txt 2>&1; then
+	cat /tmp/dnf.txt
+	fail "repo_gpgcheck passed with only the Ed25519 key, but the metadata is signed by the RSA key alone"
+fi
+grep -Ei 'signature|openpgp|gpg' /tmp/dnf.txt | head -n 3
+echo "EL$el: an old .repo no longer verifies the metadata"
+# INSTALL.md: the RSA key in place and imported, and the current paneldns.repo.
+install_key good
+rpm --import "$keyfile"
+write_repo good
+dnf install -y -q paneldns-agent > /tmp/dnf.txt 2>&1 || { cat /tmp/dnf.txt; fail "old server after the INSTALL.md migration"; }
 signed_by_rsa
-echo "EL$el: an old .repo works again after 'rpm --import gpg-rsa.key'"
+echo "EL$el: an old .repo server works again after the migration"
 
 reset
 echo "OK: EL$el ($(rpm -q rpm dnf librepo gnupg2 | tr '\n' ' '))"
