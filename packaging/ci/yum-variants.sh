@@ -5,6 +5,8 @@
 #   good/             the tree publish.sh wrote, unchanged
 #   tampered-repomd/  repomd.xml edited after it was signed
 #   attacker-repomd/  repomd.xml.asc made by a key no client trusts
+#   dual-signed/      repomd.xml.asc with an RSA and an Ed25519 signature packet, as D-40
+#                     published it: EL8 and EL9 accept it, EL10 refuses it (D-49)
 #   unsigned-rpm/     the rpms' signatures removed, metadata rebuilt and signed properly
 #   attacker-rpm/     the rpms signed by a key no client trusts, metadata signed properly
 #   tampered-rpm/     one byte of the signed rpm header changed, metadata signed properly
@@ -16,8 +18,9 @@
 #
 #   yum-variants.sh REPO WWW ATTACKER_FPR
 #
-# Environment as for packaging/repo/yum-metadata.sh (SIGN_FPR, RPM_FPR, GNUPGHOME, with the
-# attacker key's passphrase cached as well) plus AGENT.
+# Environment as for packaging/repo/yum-metadata.sh (RPM_FPR, GNUPGHOME, with the
+# attacker key's passphrase cached as well) plus AGENT, and SIGN_FPR (the Ed25519 key, for
+# dual-signed/).
 set -eu
 
 repo="$1" www="$2" attacker="$3"
@@ -38,6 +41,13 @@ done
 variant attacker-repomd
 for d in "$www/attacker-repomd"/rpm/x86_64 "$www/attacker-repomd"/rpm/aarch64; do
 	gpg --batch --yes --pinentry-mode loopback --local-user "$attacker" \
+		--armor --detach-sign --output "$d/repodata/repomd.xml.asc" "$d/repodata/repomd.xml"
+done
+
+variant dual-signed
+for d in "$www/dual-signed"/rpm/x86_64 "$www/dual-signed"/rpm/aarch64; do
+	gpg --batch --yes --pinentry-mode loopback --digest-algo SHA512 \
+		--local-user "$RPM_FPR" --local-user "$SIGN_FPR" \
 		--armor --detach-sign --output "$d/repodata/repomd.xml.asc" "$d/repodata/repomd.xml"
 done
 

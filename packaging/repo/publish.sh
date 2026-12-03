@@ -8,8 +8,8 @@
 #   DIST        directory with the signed .deb and .rpm files (release mode)
 #   REPO        checkout of paneldns-packages to update
 #   AGENT       checkout of paneldns-agent (for gpg.key, gpg-rsa.key and paneldns.repo)
-#   SIGN_FPR    primary of the Ed25519 key (gpg picks the subkey): APT and YUM metadata
-#   RPM_FPR     primary of the RSA key: YUM metadata (D-40); the rpms are signed before this
+#   SIGN_FPR    primary of the Ed25519 key (gpg picks the subkey): APT metadata
+#   RPM_FPR     primary of the RSA key: YUM metadata, alone (D-49); the rpms are signed before this
 #   GNUPGHOME   the throw-away keyring of import-keys.sh, passphrases cached in gpg-agent
 #   KEEP        versions kept per architecture and format (default 5)
 #   VALID_DAYS  APT Valid-Until, in days (default 30; spec 7.10, owner decision 2026-11-21)
@@ -132,8 +132,8 @@ fi
 
 # ---- YUM ---------------------------------------------------------------
 # Clients expire the metadata after a day (metadata_expire=1d in
-# paneldns.repo) and check repomd.xml.asc (repo_gpgcheck=1). repomd.xml.asc carries an RSA
-# and an Ed25519 signature (D-40); resign mode rebuilds and re-signs it the same way.
+# paneldns.repo) and check repomd.xml.asc (repo_gpgcheck=1). repomd.xml.asc carries one
+# signature, by the RSA key (D-49); resign mode rebuilds and re-signs it the same way.
 sh "$AGENT/packaging/repo/yum-metadata.sh" rpm/x86_64 rpm/aarch64
 
 # ---- Static files --------------------------------------------------------
@@ -151,9 +151,9 @@ do not edit it by hand. Install instructions:
 https://github.com/hostingsimple/paneldns-agent/blob/main/docs/INSTALL.md
 EOF
 
-# Self-check: the APT metadata verifies against gpg.key, and repomd.xml.asc holds a good
-# signature from each published key, each checked in a keyring that holds only that key
-# (VALIDSIG's last field is the primary's fingerprint).
+# Self-check: the APT metadata verifies against gpg.key, and repomd.xml.asc holds exactly one
+# signature packet, a good one by the RSA key, checked in a keyring that holds only that key
+# (VALIDSIG's last field is the primary's fingerprint). EL10 refuses a second packet (D-49).
 check="$(mktemp -d)"
 mkdir "$check/ed" "$check/rsa"
 gpg --homedir "$check/ed" --batch --quiet --import gpg.key
@@ -161,14 +161,13 @@ gpg --homedir "$check/rsa" --batch --quiet --import gpg-rsa.key
 gpg --homedir "$check/ed" --batch --verify apt/dists/stable/InRelease
 gpg --homedir "$check/ed" --batch --verify apt/dists/stable/Release.gpg apt/dists/stable/Release
 for d in rpm/x86_64 rpm/aarch64; do
-	for k in "ed $SIGN_FPR" "rsa $RPM_FPR"; do
-		set -- $k
-		gpg --homedir "$check/$1" --batch --status-fd 1 --verify \
-			"$d/repodata/repomd.xml.asc" "$d/repodata/repomd.xml" > "$check/status" 2>/dev/null || true
-		grep -q "^\[GNUPG:\] VALIDSIG .* $2\$" "$check/status" \
-			|| { echo "$d/repodata/repomd.xml.asc has no good signature by $2" >&2; exit 1; }
-	done
-	echo "$d/repodata/repomd.xml.asc: signed by $RPM_FPR and $SIGN_FPR"
+	n="$(gpg --homedir "$check/rsa" --batch --list-packets "$d/repodata/repomd.xml.asc" 2>/dev/null | grep -c '^:signature packet:' || true)"
+	[ "$n" = 1 ] || { echo "$d/repodata/repomd.xml.asc holds $n signature packets, not 1 (EL10 refuses more; D-49)" >&2; exit 1; }
+	gpg --homedir "$check/rsa" --batch --status-fd 1 --verify \
+		"$d/repodata/repomd.xml.asc" "$d/repodata/repomd.xml" > "$check/status" 2>/dev/null || true
+	grep -q "^\[GNUPG:\] VALIDSIG .* $RPM_FPR\$" "$check/status" \
+		|| { echo "$d/repodata/repomd.xml.asc has no good signature by $RPM_FPR" >&2; exit 1; }
+	echo "$d/repodata/repomd.xml.asc: signed by $RPM_FPR only"
 done
 rm -rf "$check"
 # Self-check: no withdrawn version is left in the tree or in the metadata just signed.

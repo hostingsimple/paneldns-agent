@@ -17,7 +17,7 @@
 # The Ed25519 primary must stay offline: only "sec#" is accepted, as before D-40. The RSA
 # key may sign with its primary (D-40). The passphrases go to gpg-agent through
 # gpg-preset-passphrase on standard input, keyed by each signing key's keygrip, so no
-# passphrase file exists and the YUM metadata can carry both signatures from one gpg call.
+# passphrase file exists (D-40; since D-49 the YUM metadata carries the RSA signature only).
 # Every later gpg and rpmsign call runs with --pinentry-mode loopback and no passphrase: a
 # key whose passphrase isn't cached fails instead of prompting. gpg-agent's max-cache-ttl
 # (2 hours by default) bounds how long the cached passphrases last.

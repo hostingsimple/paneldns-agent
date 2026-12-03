@@ -3,10 +3,9 @@
 # (decision 36, D-28, D-40). Run by the release workflow before any key is imported, and by
 # CI against throw-away keys.
 #
-#   gpg.key      Ed25519, SIGNING_FINGERPRINT: .deb packages, APT metadata, SHA256SUMS,
-#                and a second signature on the YUM metadata
+#   gpg.key      Ed25519, SIGNING_FINGERPRINT: .deb packages, APT metadata, SHA256SUMS
 #   gpg-rsa.key  RSA (EL8's rpm 4.14 reads no Ed25519), RPM_RSA_FINGERPRINT: .rpm packages
-#                and the YUM metadata
+#                and the YUM metadata (its only signature, D-49)
 #
 # Environment: AGENT (checkout of paneldns-agent), SIGNING_FINGERPRINT, RPM_RSA_FINGERPRINT.
 set -eu

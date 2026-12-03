@@ -286,3 +286,26 @@ func TestLoadMissing(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+// D-49: the PowerDNS bind flag survives the file and reaches the agent's Conf.
+func TestPowerDNSBindFlag(t *testing.T) {
+	l := &List{Format: Format, ZonesFile: "/etc/named.conf", Directory: "/var/named", PowerDNSBind: true}
+	data, err := json.Marshal(l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"powerdns_bind":true`) {
+		t.Fatalf("not in the file: %s", data)
+	}
+	back, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !back.Conf().PowerDNSBind {
+		t.Fatal("flag lost on the way to Conf")
+	}
+	off, _ := json.Marshal(&List{Format: Format})
+	if strings.Contains(string(off), "powerdns_bind") {
+		t.Fatalf("written when off: %s", off)
+	}
+}

@@ -44,7 +44,8 @@ vulnerability:
 Release packages are built and signed on GitHub-hosted runners, in a protected environment that
 needs the owner's approval. The signing keys are never in this repository; only their public
 halves are: `packaging/gpg.key` (Ed25519, fingerprint `AAE3B3B1258CAAB0ED1AE1C3697D46A632CB9283`:
-`.deb` packages, APT metadata, `SHA256SUMS`, YUM metadata) and `packaging/gpg-rsa.key` (RSA 4096,
+`.deb` packages, APT metadata, `SHA256SUMS`) and `packaging/gpg-rsa.key` (RSA 4096,
 fingerprint `727B68E4EF8626940BD8FEE1802A663003677AAB`: `.rpm` packages and YUM metadata, because
-RHEL 8's rpm can't read Ed25519; docs/DECISIONS.md D-40). How to verify
+RHEL 8's rpm can't read Ed25519, and alone on the metadata because EL10 takes one signature;
+docs/DECISIONS.md D-40, D-49). How to verify
 packages, checksums and build provenance: [`docs/INSTALL.md`](docs/INSTALL.md).

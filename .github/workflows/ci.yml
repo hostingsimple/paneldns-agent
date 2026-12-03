@@ -145,6 +145,8 @@ jobs:
       ALMA8_IMAGE: almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
       ROCKY8_IMAGE: rockylinux:8@sha256:bb506c7fb739275cb4af329f8ff21c558af43b4398bf1bb3d93ae417dac92732
       ROCKY9_IMAGE: rockylinux:9@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4
+      ALMA10_IMAGE: almalinux:10@sha256:ccf217024b3d5e268cc208d1edb384a1edee6359370cf6ea1ecbc42254e57375
+      ROCKY10_IMAGE: rockylinux:10@sha256:48fbd5632d0593a347f3a36b30ae857b3a4a66862a013be9d2ce47d1eb94d61c
       CENTOS7_IMAGE: centos:7@sha256:be65f488b7764ad3638f236b7b515b3678369a5124c47b8d32916d6487418ea4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -177,7 +179,7 @@ jobs:
             built="$(find dist -path "*linux_${arch}*" -name paneldns-agent -type f | head -n 1)"
             cmp "$RUNNER_TEMP/plain.$arch" "$built"
           done
-      - name: install, upgrade and remove on Debian, Ubuntu, AlmaLinux 8 and 9, Rocky Linux 8 and 9
+      - name: install, upgrade and remove on Debian, Ubuntu, AlmaLinux 8, 9 and 10, Rocky Linux 8, 9 and 10
         run: |
           set -eu
           run() { docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/ci:/ci:ro" "$1" sh /ci/test-package.sh "$2" /dist; }
@@ -187,16 +189,18 @@ jobs:
           run "$ALMA_IMAGE" rpm
           run "$ROCKY8_IMAGE" rpm
           run "$ROCKY9_IMAGE" rpm
+          run "$ALMA10_IMAGE" rpm
+          run "$ROCKY10_IMAGE" rpm
       - name: the rpm refuses CentOS 7 (systemd 219)
         run: docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/ci:/ci:ro" "$CENTOS7_IMAGE" sh /ci/test-package.sh rpm-refused /dist
-      - name: the services start under systemd on AlmaLinux 8 and 9, Rocky Linux 8 and 9
+      - name: the services start under systemd on AlmaLinux 8, 9 and 10, Rocky Linux 8, 9 and 10
         run: |
           set -eu
           # systemd as PID 1 needs a privileged container. CentOS 7's systemd 219
           # can't run on the runner's cgroup v2 kernel, so EL7 is not exercised here.
           # Every release runs, so one log shows which of them fail.
           failed=""
-          for v in ALMA8 ALMA ROCKY8 ROCKY9; do
+          for v in ALMA8 ALMA ROCKY8 ROCKY9 ALMA10 ROCKY10; do
             eval img=\$${v}_IMAGE
             c="ci-systemd-$(echo "$v" | tr 'A-Z' 'a-z')"
             echo "::group::$v"
@@ -225,11 +229,11 @@ jobs:
           systemd-analyze security paneldns-agent-acl.service --no-pager || true
           sudo dpkg -r paneldns-agent
 
-  # D-40: the release's signing scripts, run against THROW-AWAY keys generated in the job (no
-  # secrets), and the result installed with dnf on EL8 and EL9 with gpgcheck=1 and
+  # D-40, D-49: the release's signing scripts, run against THROW-AWAY keys generated in the job (no
+  # secrets), and the result installed with dnf on EL8, EL9 and EL10 with gpgcheck=1 and
   # repo_gpgcheck=1 from the published paneldns.repo, served over HTTP from the runner.
   signed-repo:
-    name: signed YUM repository on EL8 and EL9 (throw-away keys)
+    name: signed YUM repository on EL8, EL9 and EL10 (throw-away keys)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -239,6 +243,8 @@ jobs:
       ALMA_IMAGE: almalinux:9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047
       ROCKY8_IMAGE: rockylinux:8@sha256:bb506c7fb739275cb4af329f8ff21c558af43b4398bf1bb3d93ae417dac92732
       ROCKY9_IMAGE: rockylinux:9@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4
+      ALMA10_IMAGE: almalinux:10@sha256:ccf217024b3d5e268cc208d1edb384a1edee6359370cf6ea1ecbc42254e57375
+      ROCKY10_IMAGE: rockylinux:10@sha256:48fbd5632d0593a347f3a36b30ae857b3a4a66862a013be9d2ce47d1eb94d61c
       DEBIAN_IMAGE: debian:13@sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -376,9 +382,9 @@ jobs:
           if cmp -s "$REPO/rpm/x86_64/repodata/repomd.xml.asc" "$RUNNER_TEMP/release.asc"; then
             echo "resign mode did not re-sign repomd.xml"; exit 1
           fi
-          # repomd.xml.asc: two signature packets, RSA (algo 1) first. APT: one, Ed25519 (22).
+          # repomd.xml.asc: one signature packet, RSA (algo 1); EL10 refuses two (D-49). APT: one, Ed25519 (22).
           gpg --batch --list-packets "$REPO/rpm/x86_64/repodata/repomd.xml.asc" | grep '^:signature packet:'
-          [ "$(gpg --batch --list-packets "$REPO/rpm/x86_64/repodata/repomd.xml.asc" | grep '^:signature packet:' | sed 's/.*algo \([0-9]*\).*/\1/' | tr '\n' ' ')" = "1 22 " ]
+          [ "$(gpg --batch --list-packets "$REPO/rpm/x86_64/repodata/repomd.xml.asc" | grep '^:signature packet:' | sed 's/.*algo \([0-9]*\).*/\1/' | tr '\n' ' ')" = "1 " ]
           [ "$(gpg --batch --list-packets "$REPO/apt/dists/stable/Release.gpg" | grep '^:signature packet:' | sed 's/.*algo \([0-9]*\).*/\1/' | tr '\n' ' ')" = "22 " ]
           cmp "$REPO/gpg-rsa.key" "$AGENT/packaging/gpg-rsa.key"
           cmp "$REPO/gpg.key" "$AGENT/packaging/gpg.key"
@@ -388,7 +394,7 @@ jobs:
         run: |
           SIGN_FPR="$SIGNING_FINGERPRINT" RPM_FPR="$RPM_RSA_FINGERPRINT" \
             sh packaging/ci/yum-variants.sh "$RUNNER_TEMP/packages" "$RUNNER_TEMP/www" "$(cat "$RUNNER_TEMP/keys/attacker.fpr")"
-      - name: dnf on AlmaLinux 8 and 9, Rocky Linux 8 and 9, over HTTP
+      - name: dnf on AlmaLinux 8, 9 and 10, Rocky Linux 8, 9 and 10, over HTTP
         run: |
           set -eu
           python3 -m http.server 8080 --bind 127.0.0.1 --directory "$RUNNER_TEMP/www" > "$RUNNER_TEMP/http.log" 2>&1 &
@@ -398,7 +404,7 @@ jobs:
             curl -fsS -o /dev/null http://127.0.0.1:8080/good/gpg-rsa.key && break
             sleep 1
           done
-          for v in ALMA8 ALMA ROCKY8 ROCKY9; do
+          for v in ALMA8 ALMA ROCKY8 ROCKY9 ALMA10 ROCKY10; do
             eval img=\$${v}_IMAGE
             echo "::group::$v"
             rc=0

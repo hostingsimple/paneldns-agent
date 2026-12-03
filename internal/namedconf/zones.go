@@ -36,6 +36,10 @@ type Conf struct {
 	Includes []Include
 	// PidFile is named's pid file as a host path ("" = named's default).
 	PidFile string
+	// PowerDNSBind: PowerDNS's bind backend reads this named.conf (root
+	// found it in pdns.conf; D-49), so pdns.service is the DNS server when
+	// named doesn't run (cPanel).
+	PowerDNSBind bool
 	// InlineKeys are key statements in named.conf or in an include that
 	// also holds other configuration (enrol reports them; D-45).
 	InlineKeys []KeyRef

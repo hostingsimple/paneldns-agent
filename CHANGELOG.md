@@ -4,6 +4,38 @@ All notable changes to this project are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+From a test on a full cPanel & WHM server (cPanel 138, AlmaLinux 10.3) on 2026-12-03 (D-49).
+
+### Fixed
+
+- **The YUM repository installs on EL10 (RHEL, AlmaLinux and Rocky Linux 10).** `repomd.xml.asc`
+  carried two signature packets, RSA and Ed25519 (D-40). EL10's librepo checks it with rpm's
+  Sequoia OpenPGP code, which refuses a second packet ("Expected a bare OpenPGP signature, but it's
+  followed by a Signature Packet"), so `dnf install paneldns-agent` failed before it reached the
+  package. The metadata is now signed with the RSA key only, and `publish.sh` refuses to publish
+  metadata with more than one packet. The new metadata appears with the next release or re-sign
+  run. **A server whose `/etc/yum.repos.d/paneldns.repo` was written before D-40** (`gpgkey=`
+  naming `gpg.key`) must fetch the current `.repo` and the RSA key once (docs/INSTALL.md); its
+  metadata check fails until then.
+- **`enrol` no longer reports a failed self-check on a fresh install.** enrol's `fix-acls` changes
+  every zone file's ctime a second before its self-check, and the check reported each sampled zone
+  as failed because it was "changed less than 3s ago" (the settle window, D-46). The check now
+  waits the window out once and reads those zones again; a zone still being written is a warning,
+  since the service reads it on a later scan.
+- **`--check` names PowerDNS as the DNS server on cPanel.** cPanel runs PowerDNS with its bind
+  backend reading `/etc/named.conf`, with named stopped, and `--check` warned "DNS server unknown".
+  The root zone-list helper now records whether pdns.conf's bind backend reads this named.conf
+  (`powerdns_bind` in the zone list; only root can read pdns.conf), and the check then accepts an
+  active `pdns.service` or `pdns-server.service`.
+
+### Added
+
+- CI installs, upgrades, removes and runs the services on AlmaLinux 10 and Rocky Linux 10, and
+  installs from the signed test repository there with `repo_gpgcheck=1`. It also shows EL10
+  refusing D-40's two-signature metadata (and EL8 and EL9 accepting it).
+
 ## [1.0.0] - 2026-12-01
 
 The first stable release. It adds no new panel support over 0.1.14; it fixes what the ISPConfig and

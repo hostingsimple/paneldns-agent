@@ -488,3 +488,38 @@ func TestBINDRefusesBackslashInclude(t *testing.T) {
 		t.Error("named-compilezone ran on a zone with an escaped $INCLUDE name")
 	}
 }
+
+// D-49: on cPanel, named is stopped and PowerDNS serves the same files with its
+// bind backend; the zone list (written by root, who can read pdns.conf) says so.
+func TestBINDRunningPowerDNSBind(t *testing.T) {
+	m := newFS()
+	b := m.bind(&BIND{ConfFile: "/etc/named.conf", NoCompilezone: true})
+	active := map[string]bool{}
+	b.UnitActive = func(ctx context.Context, unit string) (bool, error) { return active[unit], nil }
+
+	// Without the list's flag an active pdns.service proves nothing about these files.
+	active["pdns.service"] = true
+	b.conf = &namedconf.Conf{}
+	if r, d := b.Running(context.Background()); r != RunningUnknown || strings.Contains(d, "PowerDNS") {
+		t.Fatalf("pdns without the bind flag: %v %s", r, d)
+	}
+	b.conf = &namedconf.Conf{PowerDNSBind: true}
+	if r, d := b.Running(context.Background()); r != RunningYes || !strings.Contains(d, "pdns.service") || !strings.Contains(d, "bind backend") {
+		t.Fatalf("pdns with the bind flag: %v %s", r, d)
+	}
+	// Debian's unit name.
+	active = map[string]bool{"pdns-server.service": true}
+	if r, d := b.Running(context.Background()); r != RunningYes || !strings.Contains(d, "pdns-server.service") {
+		t.Fatalf("pdns-server.service: %v %s", r, d)
+	}
+	// Flag set, PowerDNS stopped: still unknown, and the detail says why.
+	active = map[string]bool{}
+	if r, d := b.Running(context.Background()); r != RunningUnknown || !strings.Contains(d, "PowerDNS") {
+		t.Fatalf("pdns stopped: %v %s", r, d)
+	}
+	// named wins when it runs.
+	active = map[string]bool{"named.service": true, "pdns.service": true}
+	if r, d := b.Running(context.Background()); r != RunningYes || !strings.Contains(d, "named.service") {
+		t.Fatalf("named and pdns: %v %s", r, d)
+	}
+}

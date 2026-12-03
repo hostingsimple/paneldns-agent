@@ -36,7 +36,30 @@ const (
 func ZoneList(cfg config.Config) (*zonelist.List, error) {
 	l := &namedconf.Loader{ReadFile: readRooted, Glob: globRooted, Chroot: cfg.Chroot}
 	s := zonelist.Settle{Window: NamedConfSettle(cfg), Stat: statRooted, Now: time.Now}
-	return zonelist.BuildSettled(l, s, cfg.ZonesFile, cfg.Chroot, cfg.View)
+	lst, err := zonelist.BuildSettled(l, s, cfg.ZonesFile, cfg.Chroot, cfg.View)
+	if lst != nil && lst.Error == "" && cfg.Chroot == "" {
+		lst.PowerDNSBind = PowerDNSBindReads(cfg.ZonesFile)
+	}
+	return lst, err
+}
+
+// PowerDNSBindReads reports whether PowerDNS's bind backend reads zonesFile
+// (D-49): pdns.conf's launch= names bind ("bind" or "bind:<name>") and
+// bind-config= is that file. cPanel runs PowerDNS this way, with named
+// stopped; the agent's self-check then names pdns.service as the server.
+func PowerDNSBindReads(zonesFile string) bool {
+	pdns, file := readPDNSConf()
+	if file == "" || path.Clean(pdns["bind-config"]) != path.Clean(zonesFile) {
+		return false
+	}
+	// launch+= appends backends (PowerDNS 4.x); readPDNSFile keeps it under "launch+".
+	for _, b := range strings.Split(pdns["launch"]+","+pdns["launch+"], ",") {
+		b = strings.TrimSpace(b)
+		if b == "bind" || strings.HasPrefix(b, "bind:") {
+			return true
+		}
+	}
+	return false
 }
 
 // MinNamedConfSettle is the shortest settle window named's config files

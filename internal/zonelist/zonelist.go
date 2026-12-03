@@ -99,13 +99,16 @@ type List struct {
 	// then has no zones and the agent refuses the listing (D-14).
 	Error string `json:"error,omitempty"`
 
-	ViewUsed   string              `json:"view_used"`
-	Views      []string            `json:"views"`
-	Directory  string              `json:"directory"`
-	PidFile    string              `json:"pid_file"`
-	Zones      []Zone              `json:"zones"`
-	Skipped    int                 `json:"skipped"`
-	OtherViews map[string][]string `json:"other_views"`
+	ViewUsed  string   `json:"view_used"`
+	Views     []string `json:"views"`
+	Directory string   `json:"directory"`
+	PidFile   string   `json:"pid_file"`
+	// PowerDNSBind: pdns.conf's bind backend reads ZonesFile (D-49). Only
+	// root can read pdns.conf, so the helper records it for the agent.
+	PowerDNSBind bool                `json:"powerdns_bind,omitempty"`
+	Zones        []Zone              `json:"zones"`
+	Skipped      int                 `json:"skipped"`
+	OtherViews   map[string][]string `json:"other_views"`
 	// ConfigFiles are named.conf and every include read (host paths);
 	// Patterns the include patterns with wildcards (host paths).
 	ConfigFiles []string     `json:"config_files"`
@@ -222,7 +225,7 @@ func Parse(b []byte) (*List, error) {
 func (l *List) Conf() *namedconf.Conf {
 	c := &namedconf.Conf{
 		Directory: l.Directory, View: l.ViewUsed, Views: l.Views, Skipped: l.Skipped,
-		OtherViews: l.OtherViews, PidFile: l.PidFile,
+		OtherViews: l.OtherViews, PidFile: l.PidFile, PowerDNSBind: l.PowerDNSBind,
 	}
 	if c.OtherViews == nil {
 		c.OtherViews = map[string][]string{}
