@@ -4,7 +4,7 @@ All notable changes to this project are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.0.1] - 2026-12-04
 
 From a test on a full cPanel & WHM server (cPanel 138, AlmaLinux 10.3) on 2026-12-03 (D-49).
 
