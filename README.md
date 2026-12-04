@@ -1,5 +1,7 @@
 # paneldns-agent
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/hostingsimple/paneldns-agent/badge)](https://scorecard.dev/viewer/?uri=github.com/hostingsimple/paneldns-agent)
+
 The agent for **Panel Sync**, a PanelDNS feature. It runs as a systemd service on a hosting
 server (cPanel, DirectAdmin, another panel, or plain BIND/PowerDNS), reads that server's own DNS
 zones, and pushes every zone in full to the PanelDNS ingest API over HTTPS, with each request
