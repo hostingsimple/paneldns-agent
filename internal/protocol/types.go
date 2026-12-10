@@ -19,6 +19,7 @@ const BasePath = "/api/agent/v1"
 const (
 	PathEnrol     = BasePath + "/enrol"
 	PathRotate    = BasePath + "/rotate"
+	PathMLDSAKey  = BasePath + "/mldsa-key" // D-50
 	PathEpoch     = BasePath + "/epoch"
 	PathHeartbeat = BasePath + "/heartbeat"
 	PathInventory = BasePath + "/inventory"
@@ -86,14 +87,16 @@ func (id *ID) UnmarshalJSON(b []byte) error {
 
 // EnrolRequest is POST /enrol (spec 8.1).
 type EnrolRequest struct {
-	Code         string   `json:"code"`
-	PublicKey    string   `json:"public_key"` // base64 of the 32-byte Ed25519 key
-	Hostname     string   `json:"hostname"`
-	OS           string   `json:"os"`
-	Backend      string   `json:"backend"`
-	Panel        string   `json:"panel"`
-	PublicIPs    []string `json:"public_ips"`
-	AgentVersion string   `json:"agent_version"`
+	Code      string `json:"code"`
+	PublicKey string `json:"public_key"` // base64 of the 32-byte Ed25519 key
+	// MLDSAPublicKey is base64 of the 1952-byte ML-DSA-65 key (D-50).
+	MLDSAPublicKey string   `json:"mldsa_public_key,omitempty"`
+	Hostname       string   `json:"hostname"`
+	OS             string   `json:"os"`
+	Backend        string   `json:"backend"`
+	Panel          string   `json:"panel"`
+	PublicIPs      []string `json:"public_ips"`
+	AgentVersion   string   `json:"agent_version"`
 }
 
 // EnrolResponse answers /enrol.
@@ -104,11 +107,27 @@ type EnrolResponse struct {
 	ClusterName string   `json:"cluster_name,omitempty"`
 	SourceName  string   `json:"source_name,omitempty"`
 	AllowedIPs  []string `json:"allowed_ips,omitempty"`
+	// MLDSA is true when PanelDNS stored the ML-DSA-65 key sent (D-50);
+	// false from a PanelDNS without hybrid signatures.
+	MLDSA bool `json:"mldsa,omitempty"`
 }
 
 // RotateRequest is POST /rotate, signed with the old key.
 type RotateRequest struct {
 	PublicKey string `json:"public_key"`
+	// MLDSAPublicKey is the new ML-DSA-65 key of a hybrid server (D-50).
+	MLDSAPublicKey string `json:"mldsa_public_key,omitempty"`
+}
+
+// MLDSAKeyRequest is POST /mldsa-key (D-50).
+type MLDSAKeyRequest struct {
+	MLDSAPublicKey string `json:"mldsa_public_key"`
+}
+
+// MLDSAKeyResponse answers /mldsa-key.
+type MLDSAKeyResponse struct {
+	MLDSA bool `json:"mldsa"`
+	KeyID ID   `json:"key_id"`
 }
 
 // RotateResponse answers /rotate.
@@ -183,6 +202,9 @@ type HeartbeatResponse struct {
 	// (D-37); AccountsHash is the hash of the list PanelDNS last stored.
 	CollectAccountEmails bool   `json:"collect_account_emails,omitempty"`
 	AccountsHash         string `json:"accounts_hash,omitempty"`
+	// MLDSA says whether PanelDNS holds this server's ML-DSA-65 key (D-50).
+	// Absent (nil) from a PanelDNS without hybrid signatures.
+	MLDSA *bool `json:"mldsa,omitempty"`
 }
 
 // Account is one panel account's contact email (D-37).

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"errors"
 	"fmt"
 	"io"
@@ -33,6 +34,7 @@ type agent struct {
 	stateDir   string
 	id         *state.Identity
 	key        ed25519.PrivateKey
+	pqKey      *mldsa.PrivateKey // nil until the first start that can create it (D-50)
 	seq        *state.Sequence
 	st         *state.State
 	stExists   bool
@@ -101,6 +103,21 @@ func loadAgent(configPath, stateDir string, log *slog.Logger) (*agent, error) {
 		}
 		return a, err
 	}
+	// D-50: the ML-DSA-65 key. An agent updated from before 1.1.0 has none
+	// yet; the service creates it at start (ensureMLDSAKey). Once PanelDNS
+	// holds it, a missing file can't be replaced: PanelDNS needs its
+	// signature on every request.
+	a.pqKey, err = state.LoadMLDSAKey(p(state.MLDSAKeyFile))
+	switch {
+	case err == nil:
+	case errors.Is(err, fs.ErrNotExist):
+		a.pqKey = nil
+		if a.id.MLDSA {
+			return a, fmt.Errorf("%s is missing; PanelDNS needs its signature and the key can't be recovered: re-enrol with a new code from the dashboard", p(state.MLDSAKeyFile))
+		}
+	default:
+		return a, err
+	}
 	a.seq = &state.Sequence{Path: p(state.SequenceFile)}
 	a.st, a.stExists, err = state.Load(p(state.StateFile))
 	if err != nil {
@@ -115,6 +132,9 @@ func loadAgent(configPath, stateDir string, log *slog.Logger) (*agent, error) {
 	}
 	a.client = &protocol.Client{BaseURL: cfg.URL, HTTP: protocol.NewHTTPClient(), Seq: a.seq}
 	a.client.SetKey(a.key, a.id.SourceID, a.id.KeyID)
+	if a.pqKey != nil {
+		a.client.SetMLDSAKey(a.pqKey)
+	}
 	a.owners = newOwners(cfg)
 	return a, nil
 }
@@ -137,6 +157,7 @@ func (a *agent) engine(keyPending bool) *engine.Engine {
 		AccountEmails: a.cfg.AccountEmails,
 	}, a.src, a.client, a.owners, a.st, a.log)
 	e.Rotate = a.rotate
+	e.MLDSA = a.mldsaHeld
 	e.CheckRequested = requestedCheck(a.log, a.configPath, a.stateDir)
 	if a.cfg.Writeback {
 		e.Writebacks = a.writebacksHook()
@@ -166,6 +187,7 @@ func cmdRun(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "paneldns-agent: key rotation:", err)
 		return 1
 	}
+	a.ensureMLDSAKey()
 	a.log.Info("starting", "version", version.Version, "source", a.src.Kind(), "url", a.cfg.URL,
 		"source_id", a.id.SourceID, "interval", a.cfg.Interval, "resync", a.cfg.Resync)
 	logGuard(a.log)

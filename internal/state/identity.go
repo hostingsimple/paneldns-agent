@@ -18,6 +18,10 @@ type Identity struct {
 	// server holds agent.key.next under this key id. A start that finds it
 	// finishes the commit (cmd/paneldns-agent rotate.go).
 	NextKeyID string `json:"next_key_id,omitempty"`
+	// MLDSA is true once PanelDNS holds the ML-DSA-65 key in
+	// agent-mldsa.key (D-50): from then on PanelDNS needs both signatures,
+	// and a rotation replaces both keys.
+	MLDSA bool `json:"mldsa,omitempty"`
 }
 
 // LoadIdentity reads identity.json.

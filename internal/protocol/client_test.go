@@ -147,7 +147,7 @@ func TestSignedRequests(t *testing.T) {
 		t.Fatalf("epoch %+v %v seq %+v", ep, err, seq)
 	}
 	pub, _, _ := ed25519.GenerateKey(nil)
-	if rr, err := c.Rotate(ctx, pub); err != nil || rr.KeyID != "5" {
+	if rr, err := c.Rotate(ctx, pub, nil); err != nil || rr.KeyID != "5" {
 		t.Fatalf("rotate %+v %v", rr, err)
 	}
 	if d, _ := c.ServerDate(); d.IsZero() {

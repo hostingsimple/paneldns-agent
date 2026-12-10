@@ -338,6 +338,10 @@ func checkConfig(r *Result, env Env) {
 	modeCheck(env.ConfigPath, 0o640, "root", "paneldns-agent")
 	if env.IdentErr == nil {
 		modeCheck(env.StateDir+"/"+state.KeyFile, 0o600, "paneldns-agent", "")
+		// D-50: absent until the service's first start after an update.
+		if _, err := env.Stat(env.StateDir + "/" + state.MLDSAKeyFile); err == nil {
+			modeCheck(env.StateDir+"/"+state.MLDSAKeyFile, 0o600, "paneldns-agent", "")
+		}
 	}
 }
 

@@ -122,16 +122,23 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	// D-50: the ML-DSA-65 half of the hybrid signature, sent beside the
+	// Ed25519 key. A PanelDNS without hybrid signatures ignores it.
+	pqKey, err := state.GenerateMLDSAKey()
+	if err != nil {
+		return nil, err
+	}
 	client := &protocol.Client{BaseURL: cfg.URL, HTTP: o.HTTP}
 	resp, err := client.Enrol(ctx, &protocol.EnrolRequest{
-		Code:         code,
-		PublicKey:    protocol.EncodePublicKey(key.Public().(ed25519.PublicKey)),
-		Hostname:     host.Hostname(),
-		OS:           host.OS(),
-		Backend:      d.ZoneSource,
-		Panel:        host.Panel(),
-		PublicIPs:    host.PublicIPs(),
-		AgentVersion: version.Version,
+		Code:           code,
+		PublicKey:      protocol.EncodePublicKey(key.Public().(ed25519.PublicKey)),
+		MLDSAPublicKey: protocol.EncodeMLDSAPublicKey(pqKey.PublicKey()),
+		Hostname:       host.Hostname(),
+		OS:             host.OS(),
+		Backend:        d.ZoneSource,
+		Panel:          host.Panel(),
+		PublicIPs:      host.PublicIPs(),
+		AgentVersion:   version.Version,
 	})
 	if err != nil {
 		var ae *protocol.APIError
@@ -154,9 +161,14 @@ func Run(ctx context.Context, o Options) (*Result, error) {
 	id := &state.Identity{
 		URL: cfg.URL, SourceID: string(resp.SourceID), KeyID: string(resp.KeyID),
 		ClusterName: resp.ClusterName, SourceName: resp.SourceName, EnrolledAt: time.Now().Unix(),
+		MLDSA: resp.MLDSA,
 	}
 	os.Remove(p(state.NextKeyFile))
+	os.Remove(p(state.NextMLDSAKeyFile))
 	if err := state.WriteKey(p(state.KeyFile), key); err != nil {
+		return nil, err
+	}
+	if err := state.WriteMLDSAKey(p(state.MLDSAKeyFile), pqKey); err != nil {
 		return nil, err
 	}
 	if err := id.Save(p(state.IdentityFile)); err != nil {
@@ -260,7 +272,7 @@ func chownState(dir string) error {
 }
 
 // stateNames are the files enrol writes in the state directory.
-var stateNames = []string{state.KeyFile, state.IdentityFile, state.SequenceFile, state.StateFile, state.LockFile, "pdns-api-key"}
+var stateNames = []string{state.KeyFile, state.MLDSAKeyFile, state.IdentityFile, state.SequenceFile, state.StateFile, state.LockFile, "pdns-api-key"}
 
 // DetectAll detects the zone source and the panel's owner file.
 var DetectAll = func() (Detected, error) {

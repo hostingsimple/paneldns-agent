@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -173,6 +174,133 @@ func TestSigningVector(t *testing.T) {
 		}
 		if !protocol.Verify(pub, c.Signature, strings.ToLower(c.Method), c.Path, c.Timestamp, c.Nonce, c.Epoch, c.Seq, wire) {
 			t.Fatalf("%s: method must be upper-cased before signing", c.Name)
+		}
+	}
+}
+
+// ---- ML-DSA-65 signing vector (D-50) ---------------------------------
+
+// The ML-DSA-65 test key is made from the same 32 bytes 0x00..0x1f (FIPS
+// 204 ML-DSA.KeyGen_internal seed). The vector uses deterministic signing
+// so it can be reproduced; the agent itself signs hedged (randomised),
+// which verifies the same way.
+func vectorMLDSAKey(t *testing.T) *mldsa.PrivateKey {
+	seed := make([]byte, mldsa.PrivateKeySize)
+	for i := range seed {
+		seed[i] = byte(i)
+	}
+	k, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+type mldsaCase struct {
+	vectorCase
+	SignatureMLDSA string `json:"x_paneldns_signature_mldsa"`
+}
+
+type mldsaFile struct {
+	Comment         []string    `json:"comment"`
+	Algorithm       string      `json:"algorithm"`
+	SeedHex         string      `json:"private_key_seed_hex"`
+	Ed25519PubB64   string      `json:"ed25519_public_key_base64"`
+	MLDSAPubB64     string      `json:"mldsa_public_key_base64"`
+	MLDSAPubSize    int         `json:"mldsa_public_key_bytes"`
+	MLDSASigSize    int         `json:"mldsa_signature_bytes"`
+	Cases           []mldsaCase `json:"cases"`
+	NegativeCasesML []negative  `json:"negative_cases"`
+}
+
+func TestMLDSASigningVector(t *testing.T) {
+	path := filepath.Join(root, "signing", "mldsa65-request-signing.json")
+	key := vectorKey()
+	pub := key.Public().(ed25519.PublicKey)
+	pq := vectorMLDSAKey(t)
+	if *update {
+		vf := mldsaFile{
+			Comment: []string{
+				"Shared hybrid request-signing vector (D-50): Ed25519 and ML-DSA-65 sign the same signing string.",
+				"See testdata/README.md and docs/PROTOCOL.md section 3. TEST KEYS ONLY: both are made from the seed bytes 00..1f.",
+				"ML-DSA-65 is FIPS 204 pure mode with an empty context; the signatures here are deterministic (the agent signs hedged).",
+			},
+			Algorithm:     "Ed25519 (RFC 8032) + ML-DSA-65 (FIPS 204), signatures standard base64 with padding",
+			SeedHex:       hex.EncodeToString(key.Seed()),
+			Ed25519PubB64: base64.StdEncoding.EncodeToString(pub),
+			MLDSAPubB64:   protocol.EncodeMLDSAPublicKey(pq.PublicKey()),
+			MLDSAPubSize:  mldsa.MLDSA65PublicKeySize,
+			MLDSASigSize:  mldsa.MLDSA65SignatureSize,
+			NegativeCasesML: []negative{
+				{"ML-DSA signature over other bytes", "heartbeat", "x_paneldns_seq 43", "signature invalid"},
+				{"one bit flipped", "zones", "flip a bit of x_paneldns_signature_mldsa", "signature invalid"},
+				{"other key", "heartbeat", "verify with an ML-DSA-65 key from another seed", "signature invalid"},
+			},
+		}
+		for _, c := range vectorInputs() {
+			wire := protocol.Gzip([]byte(c.BodyJSON))
+			c.BodyGzipB64 = base64.StdEncoding.EncodeToString(wire)
+			c.BodySHA256Hex = protocol.BodyHash(wire)
+			c.SigningString = protocol.SigningString(c.Method, c.Path, c.Timestamp, c.Nonce, c.Epoch, c.Seq, wire)
+			c.Signature = protocol.Sign(key, c.Method, c.Path, c.Timestamp, c.Nonce, c.Epoch, c.Seq, wire)
+			sig, err := pq.SignDeterministic([]byte(c.SigningString), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			vf.Cases = append(vf.Cases, mldsaCase{vectorCase: c, SignatureMLDSA: base64.StdEncoding.EncodeToString(sig)})
+		}
+		writeJSON(t, path, vf)
+	}
+	var vf mldsaFile
+	readJSON(t, path, &vf)
+	if vf.SeedHex != hex.EncodeToString(key.Seed()) || vf.MLDSAPubB64 != protocol.EncodeMLDSAPublicKey(pq.PublicKey()) {
+		t.Fatal("vector keys differ from the fixed test keys")
+	}
+	if vf.MLDSAPubSize != 1952 || vf.MLDSASigSize != 3309 || len(pq.PublicKey().Bytes()) != 1952 {
+		t.Fatal("ML-DSA-65 sizes differ from FIPS 204 (1952-byte public key, 3309-byte signature)")
+	}
+	other, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), make([]byte, mldsa.PrivateKeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range vf.Cases {
+		in := vectorInputs()[i]
+		if c.Name != in.Name || c.Path != in.Path || c.Seq != in.Seq || c.BodyJSON != in.BodyJSON {
+			t.Fatalf("case %q inputs changed; regenerate with -update", c.Name)
+		}
+		wire, err := base64.StdEncoding.DecodeString(c.BodyGzipB64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := protocol.SigningString(c.Method, c.Path, c.Timestamp, c.Nonce, c.Epoch, c.Seq, wire); got != c.SigningString {
+			t.Fatalf("%s: signing string", c.Name)
+		}
+		if !protocol.Verify(pub, c.Signature, c.Method, c.Path, c.Timestamp, c.Nonce, c.Epoch, c.Seq, wire) {
+			t.Fatalf("%s: the Ed25519 half does not verify", c.Name)
+		}
+		if !protocol.VerifyMLDSA(pq.PublicKey(), c.SignatureMLDSA, c.Method, c.Path, c.Timestamp, c.Nonce, c.Epoch, c.Seq, wire) {
+			t.Fatalf("%s: the ML-DSA half does not verify", c.Name)
+		}
+		det, err := pq.SignDeterministic([]byte(c.SigningString), nil)
+		if err != nil || base64.StdEncoding.EncodeToString(det) != c.SignatureMLDSA {
+			t.Fatalf("%s: deterministic ML-DSA signature differs", c.Name)
+		}
+		// The agent's hedged signature verifies the same way.
+		hedged, err := protocol.SignMLDSA(pq, c.Method, c.Path, c.Timestamp, c.Nonce, c.Epoch, c.Seq, wire)
+		if err != nil || !protocol.VerifyMLDSA(pq.PublicKey(), hedged, c.Method, c.Path, c.Timestamp, c.Nonce, c.Epoch, c.Seq, wire) {
+			t.Fatalf("%s: hedged signature", c.Name)
+		}
+		// Negative cases.
+		if protocol.VerifyMLDSA(pq.PublicKey(), c.SignatureMLDSA, c.Method, c.Path, c.Timestamp, c.Nonce, c.Epoch, c.Seq+1, wire) {
+			t.Fatalf("%s: verifies with another seq", c.Name)
+		}
+		flipped := append([]byte{}, det...)
+		flipped[100] ^= 1
+		if protocol.VerifyMLDSA(pq.PublicKey(), base64.StdEncoding.EncodeToString(flipped), c.Method, c.Path, c.Timestamp, c.Nonce, c.Epoch, c.Seq, wire) {
+			t.Fatalf("%s: verifies with a flipped bit", c.Name)
+		}
+		if protocol.VerifyMLDSA(other.PublicKey(), c.SignatureMLDSA, c.Method, c.Path, c.Timestamp, c.Nonce, c.Epoch, c.Seq, wire) {
+			t.Fatalf("%s: verifies with another key", c.Name)
 		}
 	}
 }
