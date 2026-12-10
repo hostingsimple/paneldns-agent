@@ -4,6 +4,23 @@ All notable changes to this project are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Hybrid post-quantum request signatures** (D-50). Every signed request now carries, besides the
+  Ed25519 signature, an ML-DSA-65 signature (FIPS 204, Go's `crypto/mldsa`, pure mode, empty
+  context, hedged) of the same signing string, in `X-PanelDNS-Signature-MLDSA`. The key is
+  `/var/lib/paneldns-agent/agent-mldsa.key` (0600, PKCS #8 seed form). `enrol` makes both keys and
+  sends both public keys. A server enrolled with an earlier agent needs nothing: the service makes
+  the key at its first start after the update (never when run as root, which would leave a file the
+  service can't read) and registers it with the new `POST /mldsa-key` after a heartbeat that says
+  PanelDNS holds none, signing that request with the new key as proof of possession. A rotation of a
+  hybrid server replaces both keys, with the same lost-answer recovery as before (D-19).
+  `--check` signs its heartbeat with both keys and checks the key file's mode. PanelDNS without
+  hybrid signatures ignores the new header and fields, so this works against any PanelDNS.
+- `testdata/signing/mldsa65-request-signing.json`: the shared hybrid vector (testdata/README.md).
+
 ## [1.0.1] - 2026-12-04
 
 From a test on a full cPanel & WHM server (cPanel 138, AlmaLinux 10.3) on 2026-12-03 (D-49).

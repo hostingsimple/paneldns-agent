@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -11,13 +12,16 @@ import (
 
 // Request headers (spec 8.2).
 const (
-	HeaderKey          = "X-PanelDNS-Key"
-	HeaderTimestamp    = "X-PanelDNS-Timestamp"
-	HeaderNonce        = "X-PanelDNS-Nonce"
-	HeaderEpoch        = "X-PanelDNS-Epoch"
-	HeaderSeq          = "X-PanelDNS-Seq"
-	HeaderSignature    = "X-PanelDNS-Signature"
-	HeaderAgentVersion = "X-PanelDNS-Agent-Version"
+	HeaderKey       = "X-PanelDNS-Key"
+	HeaderTimestamp = "X-PanelDNS-Timestamp"
+	HeaderNonce     = "X-PanelDNS-Nonce"
+	HeaderEpoch     = "X-PanelDNS-Epoch"
+	HeaderSeq       = "X-PanelDNS-Seq"
+	HeaderSignature = "X-PanelDNS-Signature"
+	// HeaderSignatureMLDSA is the ML-DSA-65 half of the hybrid signature
+	// (D-50): the same signing string, signed with the agent's ML-DSA key.
+	HeaderSignatureMLDSA = "X-PanelDNS-Signature-MLDSA"
+	HeaderAgentVersion   = "X-PanelDNS-Agent-Version"
 )
 
 // BodyHash is the lower-case hex SHA-256 of the body bytes as sent on the
@@ -66,4 +70,32 @@ func Verify(pub ed25519.PublicKey, sig, method, path string, timestamp int64, no
 // standard base64 of the 32 raw bytes.
 func EncodePublicKey(pub ed25519.PublicKey) string {
 	return base64.StdEncoding.EncodeToString(pub)
+}
+
+// SignMLDSA returns the standard (padded) base64 ML-DSA-65 signature of the
+// same signing string Sign signs (D-50): FIPS 204 pure mode, empty context
+// (PHP's OpenSSL binding can't pass one), hedged (randomised) as FIPS 204
+// recommends. The signature is MLDSA65SignatureSize (3309) bytes.
+func SignMLDSA(key *mldsa.PrivateKey, method, path string, timestamp int64, nonce string, epoch, seq uint64, body []byte) (string, error) {
+	msg := SigningString(method, path, timestamp, nonce, epoch, seq, body)
+	sig, err := key.Sign(nil, []byte(msg), nil)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(sig), nil
+}
+
+// VerifyMLDSA checks an ML-DSA-65 signature the way the server does.
+func VerifyMLDSA(pub *mldsa.PublicKey, sig, method, path string, timestamp int64, nonce string, epoch, seq uint64, body []byte) bool {
+	raw, err := base64.StdEncoding.DecodeString(sig)
+	if err != nil || pub == nil || len(raw) != mldsa.MLDSA65SignatureSize {
+		return false
+	}
+	return mldsa.Verify(pub, []byte(SigningString(method, path, timestamp, nonce, epoch, seq, body)), raw, nil) == nil
+}
+
+// EncodeMLDSAPublicKey is the ML-DSA-65 public key as sent at enrolment, by
+// /mldsa-key and at rotation: standard base64 of the 1952-byte encoding.
+func EncodeMLDSAPublicKey(pub *mldsa.PublicKey) string {
+	return base64.StdEncoding.EncodeToString(pub.Bytes())
 }

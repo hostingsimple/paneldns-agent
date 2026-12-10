@@ -215,6 +215,13 @@ func buildCheckEnv(configPath, stateDir string, pre *check.PreEnrol) check.Env {
 	}
 	client := &protocol.Client{BaseURL: cfg.URL, HTTP: protocol.NewHTTPClient(), Seq: env.Sequence}
 	client.SetKey(key, env.Identity.SourceID, env.Identity.KeyID)
+	// D-50: a hybrid server's check heartbeat carries both signatures.
+	if pq, err := state.LoadMLDSAKey(p(state.MLDSAKeyFile)); err == nil {
+		client.SetMLDSAKey(pq)
+	} else if !errors.Is(err, fs.ErrNotExist) || env.Identity.MLDSA {
+		env.KeyErr = err
+		return env
+	}
 	env.Heartbeat = client.Heartbeat
 	env.ServerDate = client.ServerDate
 	env.Upload = client.CheckReport

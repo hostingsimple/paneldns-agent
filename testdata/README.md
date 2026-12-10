@@ -35,6 +35,32 @@ assert(sodium_crypto_sign_verify_detached(base64_decode($case['x_paneldns_signat
        base64_decode($vector['public_key_base64'])));
 ```
 
+## `signing/mldsa65-request-signing.json`
+
+The hybrid request-signing vector of [`docs/PROTOCOL.md`](../docs/PROTOCOL.md) section 3 and
+[D-50](../docs/DECISIONS.md): the same four requests, each signed with Ed25519
+(`x_paneldns_signature`, the same values as the Ed25519 vector) and with ML-DSA-65
+(`x_paneldns_signature_mldsa`, sent as `X-PanelDNS-Signature-MLDSA`) over the **same signing
+string**.
+
+- The ML-DSA-65 key is a **test key** made from the same 32 seed bytes `00 01 02 … 1f` (FIPS 204
+  `ML-DSA.KeyGen_internal`); `mldsa_public_key_base64` is the 1952-byte public key.
+- ML-DSA-65 is FIPS 204 pure mode with an empty context string. The signatures here are made with
+  deterministic signing so the file can be reproduced; the agent signs hedged (randomised), which
+  verifies the same way, so a server must not compare signatures byte for byte.
+- A signature is 3309 bytes (4412 characters of base64).
+
+PHP check (OpenSSL 3.5 or later), per case, with `$spki` the hex prefix
+`308207b2300b0609608648016503040312038207a100` (SubjectPublicKeyInfo of id-ml-dsa-65):
+
+```php
+$pem = "-----BEGIN PUBLIC KEY-----\n".chunk_split(base64_encode(hex2bin($spki)
+       .base64_decode($vector['mldsa_public_key_base64'])), 64, "\n")."-----END PUBLIC KEY-----\n";
+assert(openssl_verify($msg, base64_decode($case['x_paneldns_signature_mldsa']), $pem, 0) === 1);
+```
+
+The algorithm argument must be `0`: ML-DSA takes the message itself, and OpenSSL refuses a digest.
+
 ## `canonical/`
 
 The canonical-hash fixture of spec 7.4 and 8.7 and [`docs/PROTOCOL.md`](../docs/PROTOCOL.md)

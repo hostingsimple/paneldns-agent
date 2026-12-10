@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -23,6 +24,11 @@ import (
 // a lost answer (a timeout, a proxy error, a crash) discarded the new key:
 // PanelDNS had already switched to it, the old key stopped working after
 // 24 hours, and the server had to be enrolled again.
+//
+// D-50: a server whose ML-DSA-65 key PanelDNS holds (identity.json "mldsa")
+// rotates both keys together. agent-mldsa.key.next is written before
+// agent.key.next, so wherever agent.key.next exists the ML-DSA key that
+// goes with it (if the rotation had one) exists too.
 
 func (a *agent) path(n string) string { return filepath.Join(a.stateDir, n) }
 
@@ -32,6 +38,20 @@ func (a *agent) rotate(ctx context.Context) error {
 	if _, err := os.Stat(a.path(state.NextKeyFile)); err == nil {
 		return a.resolvePending(ctx)
 	}
+	// A new ML-DSA key left by a crash before agent.key.next was written
+	// was never sent.
+	os.Remove(a.path(state.NextMLDSAKeyFile))
+	var pq *mldsa.PrivateKey
+	if a.id.MLDSA && a.pqKey != nil {
+		k, err := state.GenerateMLDSAKey()
+		if err != nil {
+			return err
+		}
+		if err := state.WriteMLDSAKey(a.path(state.NextMLDSAKeyFile), k); err != nil {
+			return err
+		}
+		pq = k
+	}
 	key, err := state.GenerateKey(nil)
 	if err != nil {
 		return err
@@ -39,16 +59,35 @@ func (a *agent) rotate(ctx context.Context) error {
 	if err := state.WriteKey(a.path(state.NextKeyFile), key); err != nil {
 		return err
 	}
-	resp, err := a.client.Rotate(ctx, key.Public().(ed25519.PublicKey))
+	resp, err := a.client.Rotate(ctx, key.Public().(ed25519.PublicKey), pqPublic(pq))
 	if err == nil {
-		return a.commitRotation(key, string(resp.KeyID))
+		return a.commitRotation(key, pq, string(resp.KeyID))
 	}
 	if refusedOutright(err) {
 		// PanelDNS answered with a refusal: it registered nothing.
 		os.Remove(a.path(state.NextKeyFile))
+		os.Remove(a.path(state.NextMLDSAKeyFile))
 		return err
 	}
 	return fmt.Errorf("%w: %v", engine.ErrRotationPending, err)
+}
+
+// pqPublic is k's public key, or nil for no ML-DSA key.
+func pqPublic(k *mldsa.PrivateKey) *mldsa.PublicKey {
+	if k == nil {
+		return nil
+	}
+	return k.PublicKey()
+}
+
+// loadNextMLDSA reads agent-mldsa.key.next: nil when the pending rotation
+// replaces the Ed25519 key only.
+func (a *agent) loadNextMLDSA() (*mldsa.PrivateKey, error) {
+	k, err := state.LoadMLDSAKey(a.path(state.NextMLDSAKeyFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	return k, err
 }
 
 // refusedOutright reports a /rotate error after which PanelDNS certainly
@@ -108,13 +147,20 @@ func (a *agent) resolvePending(ctx context.Context) error {
 	key, err := state.LoadKey(next)
 	if err != nil {
 		os.Remove(next)
+		os.Remove(a.path(state.NextMLDSAKeyFile))
 		return fmt.Errorf("unreadable %s removed: %w", next, err)
 	}
+	pq, err := a.loadNextMLDSA()
+	if err != nil {
+		os.Remove(next)
+		os.Remove(a.path(state.NextMLDSAKeyFile))
+		return fmt.Errorf("unreadable %s removed: %w", a.path(state.NextMLDSAKeyFile), err)
+	}
 	pub := key.Public().(ed25519.PublicKey)
-	resp, err := a.client.Rotate(ctx, pub)
+	resp, err := a.client.Rotate(ctx, pub, pqPublic(pq))
 	if err == nil {
 		a.log.Info("key rotation: PanelDNS registered the new key on the second try")
-		return a.commitRotation(key, string(resp.KeyID))
+		return a.commitRotation(key, pq, string(resp.KeyID))
 	}
 	var ae *protocol.APIError
 	if !errors.As(err, &ae) || (ae.Status != http.StatusConflict && ae.Status != http.StatusBadRequest && ae.Status != http.StatusUnauthorized) {
@@ -124,11 +170,20 @@ func (a *agent) resolvePending(ctx context.Context) error {
 	cand, ok := nextKeyID(a.id.KeyID)
 	if !ok {
 		os.Remove(next)
+		os.Remove(a.path(state.NextMLDSAKeyFile))
 		return fmt.Errorf("key rotation: can't tell whether PanelDNS holds the new key (key id %q is not a number); it was dropped, and if the current key stops working the server must be enrolled again", a.id.KeyID)
 	}
 	probe := &protocol.Client{BaseURL: a.client.BaseURL, HTTP: a.client.HTTP, Seq: a.client.Seq, Now: a.client.Now, Rand: a.client.Rand}
 	probe.SetKey(key, a.id.SourceID, cand)
-	presp, perr := probe.Rotate(ctx, pub)
+	// The new pair signs the probe: a hybrid server checks the new ML-DSA
+	// key with the new Ed25519 one. Without a new ML-DSA key the current
+	// one goes along (PanelDNS ignores it for an Ed25519-only server).
+	if pq != nil {
+		probe.SetMLDSAKey(pq)
+	} else if a.pqKey != nil {
+		probe.SetMLDSAKey(a.pqKey)
+	}
+	presp, perr := probe.Rotate(ctx, pub, pqPublic(pq))
 	accepted, known := signatureAccepted(perr)
 	switch {
 	case !known:
@@ -139,9 +194,10 @@ func (a *agent) resolvePending(ctx context.Context) error {
 			id = string(presp.KeyID)
 		}
 		a.log.Info("key rotation: the answer to /rotate was lost, but PanelDNS holds the new key; using it", "key_id", id)
-		return a.commitRotation(key, id)
+		return a.commitRotation(key, pq, id)
 	}
 	os.Remove(next)
+	os.Remove(a.path(state.NextMLDSAKeyFile))
 	if oldRefused {
 		return errors.New("key rotation: PanelDNS refuses both the current and the new key; enrol this server again with a new code from the dashboard")
 	}
@@ -161,15 +217,21 @@ func nextKeyID(cur string) (string, bool) {
 	return strconv.FormatUint(n+1, 10), true
 }
 
-// commitRotation switches to the new key PanelDNS holds under keyID. The
-// key id goes into identity.json first (NextKeyID), then the key file is
-// renamed, then the key id becomes the current one, so a crash at any
-// point leaves enough on disk for recoverRotation.
-func (a *agent) commitRotation(key ed25519.PrivateKey, keyID string) error {
+// commitRotation switches to the new key PanelDNS holds under keyID (and
+// the new ML-DSA key pq, if the rotation had one). The key id goes into
+// identity.json first (NextKeyID), then the key files are renamed (the
+// ML-DSA one first), then the key id becomes the current one, so a crash at
+// any point leaves enough on disk for recoverRotation.
+func (a *agent) commitRotation(key ed25519.PrivateKey, pq *mldsa.PrivateKey, keyID string) error {
 	a.id.NextKeyID = keyID
 	if err := a.id.Save(a.path(state.IdentityFile)); err != nil {
 		a.id.NextKeyID = ""
 		return fmt.Errorf("%w: saving the new key id: %v", engine.ErrRotationPending, err)
+	}
+	if pq != nil {
+		if err := os.Rename(a.path(state.NextMLDSAKeyFile), a.path(state.MLDSAKeyFile)); err != nil {
+			return fmt.Errorf("%w: %v", engine.ErrRotationPending, err)
+		}
 	}
 	if err := os.Rename(a.path(state.NextKeyFile), a.path(state.KeyFile)); err != nil {
 		return fmt.Errorf("%w: %v", engine.ErrRotationPending, err)
@@ -177,6 +239,10 @@ func (a *agent) commitRotation(key ed25519.PrivateKey, keyID string) error {
 	a.id.KeyID, a.id.NextKeyID = keyID, ""
 	a.key = key
 	a.client.SetKey(key, a.id.SourceID, a.id.KeyID)
+	if pq != nil {
+		a.pqKey = pq
+		a.client.SetMLDSAKey(pq)
+	}
 	if err := a.id.Save(a.path(state.IdentityFile)); err != nil {
 		return err
 	}
@@ -192,6 +258,17 @@ func (a *agent) recoverRotation() (keyPending bool, err error) {
 	_, statErr := os.Stat(next)
 	nextExists := statErr == nil
 	if a.id.NextKeyID != "" {
+		if _, err := os.Stat(a.path(state.NextMLDSAKeyFile)); err == nil {
+			if err := os.Rename(a.path(state.NextMLDSAKeyFile), a.path(state.MLDSAKeyFile)); err != nil {
+				return false, err
+			}
+			pq, err := state.LoadMLDSAKey(a.path(state.MLDSAKeyFile))
+			if err != nil {
+				return false, err
+			}
+			a.pqKey = pq
+			a.client.SetMLDSAKey(pq)
+		}
 		if nextExists {
 			if err := os.Rename(next, a.path(state.KeyFile)); err != nil {
 				return false, err
@@ -215,6 +292,9 @@ func (a *agent) recoverRotation() (keyPending bool, err error) {
 	}
 	if nextExists {
 		a.log.Info("key rotation: a new key from an earlier rotation is waiting; checking which key PanelDNS holds")
+	} else {
+		// D-50: an ML-DSA key written just before a crash, never sent.
+		os.Remove(a.path(state.NextMLDSAKeyFile))
 	}
 	return nextExists, nil
 }

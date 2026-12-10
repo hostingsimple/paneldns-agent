@@ -96,6 +96,10 @@ type Engine struct {
 	// emails and Config.AccountEmails is on, with the hash of the list it
 	// last stored (D-37).
 	Accounts func(ctx context.Context, storedHash string)
+	// MLDSA is called after a heartbeat whose answer says whether PanelDNS
+	// holds this server's ML-DSA-65 key (D-50), before any key rotation, so
+	// a rotation knows whether to replace both keys.
+	MLDSA func(ctx context.Context, held bool)
 
 	st         *state.State
 	overlay    protocol.Overlay
@@ -111,6 +115,7 @@ type Engine struct {
 	needEpoch    bool
 	rotate       bool
 	keyPending   bool
+	mldsaHeld    *bool // the last heartbeat's answer on the ML-DSA key (D-50); nil: none
 
 	backoff     backoff.Backoff
 	nextAttempt time.Time
@@ -596,6 +601,10 @@ func (e *Engine) send(ctx context.Context) error {
 	if err := e.heartbeat(ctx, false); err != nil {
 		return err
 	}
+	if e.mldsaHeld != nil && e.MLDSA != nil && !e.keyPending {
+		e.MLDSA(ctx, *e.mldsaHeld)
+	}
+	e.mldsaHeld = nil
 	if e.rotate && !e.keyPending && e.Rotate != nil {
 		if err := e.Rotate(ctx); errors.Is(err, ErrRotationPending) {
 			e.log.Warn("key rotation: no answer from PanelDNS; both keys are kept until it shows which one it has", "err", err)
@@ -909,6 +918,9 @@ func (e *Engine) heartbeat(ctx context.Context, check bool) error {
 	}
 	if resp.RotateKey {
 		e.rotate = true
+	}
+	if !check {
+		e.mldsaHeld = resp.MLDSA
 	}
 	if resp.CheckRequested {
 		e.checkDue = true
