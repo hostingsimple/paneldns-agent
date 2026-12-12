@@ -50,6 +50,7 @@ Every request except `/enrol` carries:
 | `X-PanelDNS-Epoch` | decimal; `0` only on `/epoch` when the agent has no epoch |
 | `X-PanelDNS-Seq` | decimal, starts at 1 in each epoch, +1 per request |
 | `X-PanelDNS-Signature` | standard base64 (RFC 4648 section 4, with padding) of the 64-byte Ed25519 signature [P-06] |
+| `X-PanelDNS-Signature-MLDSA` | 1.1.0+ (D-50): standard base64 of the 3309-byte ML-DSA-65 signature of the same message, by the agent's ML-DSA key |
 
 The signed message is these seven fields joined with `\n` (0x0A), with no trailing newline:
 
@@ -66,6 +67,16 @@ METHOD \n PATH \n TIMESTAMP \n NONCE \n EPOCH \n SEQ \n HEX(SHA-256(BODY))
 
 The Ed25519 key is the agent's own (RFC 8032, pure Ed25519, no context, no pre-hash). Verify in
 PHP with `sodium_crypto_sign_verify_detached($sig, $message, $publicKey)`.
+
+**Hybrid signatures (1.1.0+, D-50).** The agent also holds an ML-DSA-65 key (FIPS 204, made with
+Go's `crypto/mldsa`) and signs the **same message** with it: pure ML-DSA, an empty context string,
+hedged (randomised) signing. The public key is 1952 bytes and a signature 3309 bytes (FIPS 204
+table 2). Every signed request carries both signatures once the agent has the key. A server that
+holds the source's ML-DSA key must check both and refuse a request missing either; a server that
+holds none ignores the ML-DSA header. Verify in PHP (OpenSSL 3.5+) with `openssl_verify($message,
+$sig, $pem, 0)`, where `$pem` wraps the raw key in its SubjectPublicKeyInfo (testdata/README.md);
+the algorithm must be `0`, since ML-DSA takes the message itself. Shared vector:
+`testdata/signing/mldsa65-request-signing.json`.
 
 **Replay and ordering** (server side, as spec 8.2 states; listed so the agent's behaviour makes
 sense):
@@ -88,6 +99,7 @@ new timestamp, nonce and seq.
 
 ```json
 {"code": "<one-time code>", "public_key": "<base64 of the 32-byte Ed25519 public key>",
+ "mldsa_public_key": "<base64 of the 1952-byte ML-DSA-65 public key>",
  "hostname": "web1.example.com", "os": "Debian GNU/Linux 13 (trixie)", "backend": "bind",
  "panel": "directadmin", "public_ips": ["192.0.2.10"], "agent_version": "1.0.0"}
 ```
@@ -99,6 +111,7 @@ new timestamp, nonce and seq.
   link-local, from its interfaces (no outside lookup). The allowlist prefill uses the request's
   TCP peer address, not this list (spec 8.1).
 - There is no proof of possession of the private key; the code is the credential. [P-09]
+- `mldsa_public_key` (1.1.0+, D-50): a server without hybrid signatures ignores it.
 
 Answer `200`:
 
@@ -108,7 +121,8 @@ Answer `200`:
 ```
 
 `epoch` must be at least 1. `cluster_name`, `source_name` and `allowed_ips` are optional and
-only displayed. Errors the agent explains to the person running `enrol`: `401`/`404`/`410` (code
+only displayed. `"mldsa": true` (D-50) says the server stored the ML-DSA key; absent or false, the
+agent registers it later (section 4.11). Errors the agent explains to the person running `enrol`: `401`/`404`/`410` (code
 invalid, expired or used), `403` `ip_refused`, `429`. The agent writes nothing to disk unless
 enrolment succeeds.
 
@@ -128,6 +142,13 @@ Body `{"public_key": "<base64 32 bytes>"}`, signed with the **old** key. Answer
 `{"key_id": "<new key id>"}`. From then on the agent signs with the new key and sends
 `X-PanelDNS-Key: <source_id>.<new key_id>`. The agent rotates only when a heartbeat answer has
 `"rotate_key": true`.
+
+D-50: when the server holds the agent's ML-DSA key (`identity.json` `"mldsa": true`), the body
+also has `"mldsa_public_key"`, a new ML-DSA-65 key; the request is signed with both old keys, and
+both keys switch together. The new ML-DSA key is written to `agent-mldsa.key.next` before
+`agent.key.next`, and both are kept while the outcome is unknown; the probe below signs with both
+new keys. A server that holds no ML-DSA key answers a `/rotate` carrying one with `409
+mldsa_not_registered`; one that holds a key refuses a `/rotate` without a new one with `400`.
 
 When the answer is lost (no answer, 5xx, a 2xx without a usable key id), the agent keeps both keys
 and, before its next requests, sends the same `/rotate` again signed with the old key, and if
@@ -171,7 +192,7 @@ Answer (every field optional):
  "latest_version": "1.1.0", "minimum_version": "1.0.0", "minimum_grace_until": 1796000000,
  "resync": false, "resync_names": ["example.com"], "rotate_key": false,
  "check_requested": false, "cluster_name": "Brand A", "source_name": "web1",
- "writebacks_pending": 0, "collect_account_emails": false, "accounts_hash": ""}
+ "writebacks_pending": 0, "collect_account_emails": false, "accounts_hash": "", "mldsa": true}
 ```
 
 - `config` is the overlay of spec 7.2. `interval` (seconds, used only if ≥ 15) and `resync`
@@ -183,6 +204,9 @@ Answer (every field optional):
 - `resync_names` → those zones are re-read and pushed in full on the next cycle, even if
   unchanged.
 - `rotate_key: true` → section 4.3 after this cycle.
+- `mldsa` (1.1.0+, D-50): whether the server holds this server's ML-DSA-65 key. `false` → the
+  agent registers its key (4.11) after this heartbeat, before any rotation; absent (a server
+  without hybrid signatures) → nothing. The agent records the answer in `identity.json`.
 - `check_requested: true` → after this cycle the service runs the same checks as `--check` and
   sends the report to section 4.8, at most once every 10 minutes (D-35). Agents before 0.1.8
   ignore it.
@@ -331,6 +355,18 @@ Ack reports what became of them:
 result only for an edit it delivered to this server with that nonce; the answer is
 `{"taken": 3}`. What PanelDNS serves comes from the zone's next push, never from the edit.
 
+### 4.11 `POST /api/agent/v1/mldsa-key` (1.1.0+, D-50)
+
+Body `{"mldsa_public_key": "<base64 of the 1952-byte ML-DSA-65 public key>"}`. Signed with the
+current Ed25519 key and, in `X-PanelDNS-Signature-MLDSA`, with the ML-DSA key being registered:
+that signature is the proof the agent holds the key. Answer `{"mldsa": true, "key_id": "<id>"}`.
+The agent sends it after a heartbeat answer with `"mldsa": false`, so an agent updated from before
+1.1.0 adds its key without a new enrolment code. The same key again answers `200`. A server that
+already holds another key refuses the request's signature (`401`); signed with the previous key
+during a rotation it answers `409 key_rotation_pending`. Past the server's cut-off for Ed25519-only
+agents every request of such an agent, this one included, is `426 hybrid_required`: the server
+must then be enrolled again.
+
 ## 5. Canonical zone text and content hash (spec 7.4, 8.7)
 
 The server must compute the same hash from pushed text (and from a DirectAdmin native push), so
@@ -478,7 +514,9 @@ problem), `unauthorized` (401), `upgrade_required` (426). Any other code is logg
 |---|---|---|
 | `agent.key` | 0600 | Ed25519 private key, PKCS #8 PEM; refused at start if group or others can read it |
 | `agent.key.next` | 0600 | only during a rotation |
-| `identity.json` | 0600 | URL, source id, key id, names |
+| `agent-mldsa.key` | 0600 | 1.1.0+ (D-50): ML-DSA-65 private key as its 32-byte seed, PKCS #8 PEM (`openssl pkey -pubout` reads it with OpenSSL 3.5+); made at enrolment, or by the service at its first start after an update |
+| `agent-mldsa.key.next` | 0600 | only during a rotation of a hybrid server |
+| `identity.json` | 0600 | URL, source id, key id, names; `mldsa` (D-50): whether the server holds the ML-DSA key |
 | `sequence.json` | 0600 | epoch and last seq |
 | `state.json` | 0600 | per-zone fingerprint, hash, acknowledged hash, last status; pending deletions; last inventory |
 | `pdns-api-key` | 0600 | PowerDNS sources only |

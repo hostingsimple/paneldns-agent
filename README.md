@@ -34,8 +34,8 @@ install there.
 ## How it works
 
 1. `paneldns-agent enrol --url https://app.paneldns.example --code - <<< '<one-time code>'` (as root)
-   detects the zone source and the panel's owner file, generates an Ed25519 key pair on the
-   server, sends only the public key with the code, grants the `paneldns-agent` user read
+   detects the zone source and the panel's owner file, generates an Ed25519 and an ML-DSA-65
+   key pair on the server, sends only the public keys with the code, grants the `paneldns-agent` user read
    access through POSIX ACLs (never group membership in `named`, `bind` or `pdns`), runs
    `--check` as that user and starts the service. It also enables `paneldns-agent-acl.path`, a
    root watcher that runs `paneldns-agent fix-acls` when the panel writes zone files, because
@@ -89,6 +89,13 @@ including the canonical zone text and content hash, in [`docs/PROTOCOL.md`](docs
 - Every request is signed with Ed25519 over the method, path, time stamp, a random nonce, the
   server-issued epoch, a sequence number that only increases, and the SHA-256 of the body bytes
   as sent. Replays and reordered requests are refused by the server.
+- From 1.1.0 the same bytes are also signed with **ML-DSA-65**, the post-quantum signature of
+  [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final) (Go's `crypto/mldsa`; the private key is
+  `/var/lib/paneldns-agent/agent-mldsa.key`, mode 0600). Once PanelDNS holds a server's ML-DSA-65
+  public key it requires both signatures, so a forger would have to break both algorithms. An
+  agent updated from an earlier version makes the key at its first start and registers it itself,
+  proving it holds it (`POST /mldsa-key`, [`docs/PROTOCOL.md`](docs/PROTOCOL.md) section 4.11):
+  nothing to do on the server. A rotation replaces both keys ([D-50](docs/DECISIONS.md)).
 - HTTPS only, certificate always verified. PanelDNS also refuses requests from addresses that
   are not on the server's IP allowlist; the agent says so plainly in its log and in `--check`.
 - The service runs as the `paneldns-agent` user with no capabilities, `NoNewPrivileges`,
@@ -210,7 +217,7 @@ the agent.
 | `internal/backoff/` | Exponential backoff with full jitter |
 | `internal/state/` | Atomic state files in `/var/lib/paneldns-agent` |
 | `internal/safefs/` | How root touches the agent-owned state directory: by descriptor, never through a link (D-42) |
-| `internal/protocol/` | Ingest API: wire types, Ed25519 request signing, HTTPS client |
+| `internal/protocol/` | Ingest API: wire types, Ed25519 + ML-DSA-65 request signing, HTTPS client |
 | `internal/enrol/` | `enrol`: detection, key generation, enrolment, read ACLs, the zone list helper's watch list |
 | `internal/host/` | Host name, OS, panel and public addresses |
 | `internal/owners/` | Panel owner files; CyberPanel's owners from its database and their export (D-47) |

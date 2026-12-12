@@ -2057,3 +2057,49 @@ rewrites anyway): `export-zones` wrote `powerdns_bind: true`; `--check` right af
 file's mode was set to itself (a ctime change, as fix-acls makes) read every zone OK and named
 "PowerDNS: systemd unit pdns.service is active, and its bind backend reads this named.conf"; the
 list was then rewritten by the installed 1.0.0 and the test binary removed.
+
+## D-50 Hybrid Ed25519 + ML-DSA-65 request signatures (D-19, D-35; PanelDNS PSYNC-PQ-SIG-01)
+
+**Why.** Every request already travels inside TLS with the hybrid `X25519MLKEM768` key exchange,
+so recorded traffic is safe from a future quantum computer. The request signature is not: a
+quantum computer that could forge Ed25519 could push zones as any agent whose public key it has.
+A signature only has to hold when it is checked, so this is not urgent, but Go 1.27 has
+`crypto/mldsa` (FIPS 204) and PanelDNS's image has OpenSSL 3.5, so both sides can do it now.
+
+**Decision.** Hybrid, not a switch: every signed request carries the Ed25519 signature as before
+and an ML-DSA-65 signature of the **same signing string** (`X-PanelDNS-Signature-MLDSA`), and a
+server that holds the source's ML-DSA key checks both. A forger then has to break both
+algorithms. Details:
+
+- **ML-DSA-65** (FIPS 204 security category 3): 1952-byte public key, 3309-byte signature
+  (4412 characters of base64, well inside nginx's 8 KB header line and every proxy limit we use).
+  ML-DSA-44 would be smaller; 65 matches the category of the TLS key exchange's ML-KEM-768.
+- **Pure ML-DSA, empty context.** PHP's OpenSSL binding (`openssl_verify(..., 0)`) can't pass a
+  context string, so the server could not check one. Domain separation comes from the signing
+  string itself.
+- **Hedged signing** (Go's default `Sign`), as FIPS 204 recommends. The shared vector uses
+  deterministic signing so it can be reproduced; a server never compares signatures byte for byte.
+- **The key file** is the 32-byte seed in PKCS #8 (RFC 9881's seed form), `agent-mldsa.key`, 0600,
+  checked like `agent.key`. OpenSSL 3.5 reads it, so an operator can print the public key.
+- **Upgrade without touching the server.** An agent enrolled before 1.1.0 has no ML-DSA key.
+  The service makes one at its first start (never as root: a root-owned file would be unreadable
+  to the service) and signs every request with both keys at once; a server that holds no ML-DSA
+  key ignores the header. A heartbeat answer with `"mldsa": false` makes the agent register the
+  key with `POST /mldsa-key`, signed with the current Ed25519 key and with the new key, which is
+  the proof that the agent holds it. Sending the same key again is fine (a lost answer); the
+  answer is recorded in `identity.json` (`mldsa`).
+- **Rotation** of a hybrid server replaces both keys in one `/rotate` (D-19's recovery applies to
+  both: `agent-mldsa.key.next` is written before `agent.key.next`, renamed before it, and the
+  probe signs with both new keys). A server whose key PanelDNS doesn't hold yet rotates Ed25519
+  only; PanelDNS refuses a key there (`409 mldsa_not_registered`).
+- **No downgrade.** Once PanelDNS holds a server's ML-DSA key it refuses a request without a valid
+  ML-DSA signature. Until then the Ed25519 key alone can register an ML-DSA key: that window is
+  the upgrade path, and PanelDNS closes it with a cut-off date (off by default) after which
+  Ed25519-only agents, their enrolments and `/mldsa-key` are refused (`426 hybrid_required`); such
+  a server is then enrolled again.
+
+**Tests.** `TestMLDSASigningVector` (the shared vector, both halves, negatives), `state`'s key
+file tests, and `cmd/paneldns-agent`'s `TestMLDSAKeyAddedByAnUpdatedAgent`, `TestRotateHybrid`
+(with a lost answer), `TestRotateEd25519OnlyKeepsTheMLDSAKey` and
+`TestRecoverRotationRenamesTheMLDSAKey`, against a fake that applies PanelDNS's rules. PanelDNS
+checks the same vector inside its image with OpenSSL 3.5.

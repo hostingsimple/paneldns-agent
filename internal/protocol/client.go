@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
@@ -43,7 +44,8 @@ type Client struct {
 
 	mu       sync.Mutex
 	key      ed25519.PrivateKey
-	keyID    string // "<source id>.<key id>"
+	pqKey    *mldsa.PrivateKey // ML-DSA-65 half of the signature (D-50); nil = Ed25519 only
+	keyID    string            // "<source id>.<key id>"
 	lastDate time.Time
 	lastSent time.Time
 }
@@ -73,6 +75,15 @@ func (c *Client) SetKey(key ed25519.PrivateKey, sourceID, keyID string) {
 	defer c.mu.Unlock()
 	c.key = key
 	c.keyID = sourceID + "." + keyID
+}
+
+// SetMLDSAKey sets the ML-DSA-65 key that signs every request beside the
+// Ed25519 key (D-50). PanelDNS ignores the ML-DSA signature of a server
+// that holds no ML-DSA key yet, and requires it once it holds one.
+func (c *Client) SetMLDSAKey(key *mldsa.PrivateKey) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pqKey = key
 }
 
 // ServerDate is the Date header of the last answer (for the clock-skew
@@ -147,7 +158,7 @@ func (c *Client) do(ctx context.Context, path string, signed bool, build func(ep
 	req.Header.Set(HeaderAgentVersion, version.Version)
 	if signed {
 		c.mu.Lock()
-		key, keyID := c.key, c.keyID
+		key, pqKey, keyID := c.key, c.pqKey, c.keyID
 		c.mu.Unlock()
 		if key == nil {
 			return errors.New("no signing key loaded")
@@ -163,6 +174,13 @@ func (c *Client) do(ctx context.Context, path string, signed bool, build func(ep
 		req.Header.Set(HeaderEpoch, strconv.FormatUint(epoch, 10))
 		req.Header.Set(HeaderSeq, strconv.FormatUint(seq, 10))
 		req.Header.Set(HeaderSignature, Sign(key, http.MethodPost, u.EscapedPath(), ts, nonce, epoch, seq, body))
+		if pqKey != nil {
+			pqSig, err := SignMLDSA(pqKey, http.MethodPost, u.EscapedPath(), ts, nonce, epoch, seq, body)
+			if err != nil {
+				return fmt.Errorf("ML-DSA signature: %w", err)
+			}
+			req.Header.Set(HeaderSignatureMLDSA, pqSig)
+		}
 	}
 	httpc := c.HTTP
 	if httpc == nil {
@@ -241,10 +259,16 @@ func (c *Client) Epoch(ctx context.Context) (*EpochResponse, error) {
 	return out, nil
 }
 
-// Rotate registers a new public key, signed with the current key.
-func (c *Client) Rotate(ctx context.Context, newPub ed25519.PublicKey) (*RotateResponse, error) {
+// Rotate registers a new public key, signed with the current key. newPQ is
+// the new ML-DSA-65 key of a hybrid server (D-50): both keys rotate
+// together; nil rotates the Ed25519 key only.
+func (c *Client) Rotate(ctx context.Context, newPub ed25519.PublicKey, newPQ *mldsa.PublicKey) (*RotateResponse, error) {
 	out := &RotateResponse{}
-	if err := c.do(ctx, PathRotate, true, fixed(&RotateRequest{PublicKey: EncodePublicKey(newPub)}), out); err != nil {
+	r := &RotateRequest{PublicKey: EncodePublicKey(newPub)}
+	if newPQ != nil {
+		r.MLDSAPublicKey = EncodeMLDSAPublicKey(newPQ)
+	}
+	if err := c.do(ctx, PathRotate, true, fixed(r), out); err != nil {
 		return nil, err
 	}
 	if out.KeyID == "" || strings.Contains(string(out.KeyID), ".") {
@@ -253,6 +277,22 @@ func (c *Client) Rotate(ctx context.Context, newPub ed25519.PublicKey) (*RotateR
 		return nil, &APIError{Path: PathRotate, Status: http.StatusOK, Message: "the server sent an unusable key id"}
 	}
 	return out, nil
+}
+
+// AddMLDSAKey registers the server's first ML-DSA-65 key (D-50): an agent
+// updated to 1.1.0 or later adds it without a new enrolment code. The
+// request is signed with the Ed25519 key PanelDNS holds and with the key
+// being registered (SetMLDSAKey first), which proves the agent holds it.
+// Sending the key PanelDNS already holds answers 200 again.
+func (c *Client) AddMLDSAKey(ctx context.Context, pub *mldsa.PublicKey) error {
+	out := &MLDSAKeyResponse{}
+	if err := c.do(ctx, PathMLDSAKey, true, fixed(&MLDSAKeyRequest{MLDSAPublicKey: EncodeMLDSAPublicKey(pub)}), out); err != nil {
+		return err
+	}
+	if !out.MLDSA {
+		return &APIError{Path: PathMLDSAKey, Status: http.StatusOK, Message: "PanelDNS did not confirm the ML-DSA key"}
+	}
+	return nil
 }
 
 // Heartbeat implements engine.API.
