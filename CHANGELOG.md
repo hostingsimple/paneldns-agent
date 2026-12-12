@@ -6,6 +6,14 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-12
+
+### Security
+
+- **Built with Go 1.27.5** for GO-2026-7052, a flaw in Go's HTTP/2 client
+  (`net/http/internal/http2`), found in 1.27.4 and reachable from the agent's PowerDNS API
+  calls. Every earlier release was built with an affected Go; update to this one.
+
 ### Added
 
 - **Hybrid post-quantum request signatures** (D-50). Every signed request now carries, besides the
